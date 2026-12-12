@@ -1,0 +1,5 @@
+data/
+warehouse/
+__pycache__/
+.venv/
+*.parquet
