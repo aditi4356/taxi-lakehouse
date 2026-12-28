@@ -2,7 +2,7 @@ version: 2
 
 models:
   - name: dim_date
-    description: Calendar date dimension with congestion pricing period flags and Jan 2024 YoY baseline.
+    description: Calendar date dimension with exact matched congestion pricing windows.
     columns:
       - name: date_key
         tests:
@@ -16,7 +16,13 @@ models:
         tests:
           - accepted_values:
               arguments:
-                values: ["jan_2024_yoy_baseline", "pre_cbd_holiday", "jan_2025_pre_rollout", "post_cbd"]
+                values:
+                  - "jan_2024_new_year"
+                  - "jan_2024_yoy_matched"
+                  - "nov_dec_2024_holiday"
+                  - "jan_2025_new_year"
+                  - "jan_2025_post_cbd"
+                  - "other_period"
 
   - name: dim_zone
     description: NYC TLC taxi zone lookup dimension.
@@ -90,7 +96,7 @@ models:
           - not_null
 
   - name: mart_congestion_impact
-    description: Before/after comparison of the Jan 2025 Manhattan CBD congestion fee by borough, including Jan 2024 YoY baseline.
+    description: Matched-date before/after comparison of the Jan 2025 Manhattan CBD congestion fee by borough and fare segment.
     columns:
       - name: congestion_period
         tests:
@@ -98,3 +104,9 @@ models:
       - name: borough
         tests:
           - not_null
+      - name: fare_segment
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["Flex Fare (0)", "Standard Metered (1-6)"]

@@ -1,7 +1,11 @@
 SELECT
     d.congestion_period,
     z.borough,
-    COUNT(DISTINCT d.full_date) AS active_days,
+    CASE
+        WHEN f.payment_type_id = 0 THEN 'Flex Fare (0)'
+        ELSE 'Standard Metered (1-6)'
+    END AS fare_segment,
+    COUNT(DISTINCT d.full_date) AS calendar_days,
     COUNT(*) AS trip_count,
     ROUND(COUNT(*) * 1.0 / NULLIF(COUNT(DISTINCT d.full_date), 0), 1) AS avg_daily_trips,
     ROUND(SUM(f.total_amount), 2) AS total_revenue,
@@ -19,9 +23,13 @@ INNER JOIN {{ ref('dim_date') }} d
     ON f.pickup_date_key = d.date_key
 INNER JOIN {{ ref('dim_zone') }} z
     ON f.pu_location_id = z.location_id
+WHERE f.pickup_month = f.source_month
+  AND d.congestion_period != 'other_period'
 GROUP BY
     d.congestion_period,
-    z.borough
+    z.borough,
+    fare_segment
 ORDER BY
-    d.congestion_period,
-    trip_count DESC
+    z.borough,
+    fare_segment,
+    d.congestion_period

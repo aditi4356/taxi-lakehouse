@@ -65,13 +65,16 @@ def print_business_insights(gold_db: Path) -> None:
         """
     ).show()
 
-    print("\n2) Congestion Fee Impact (Jan 2024 YoY vs Nov-Dec Holiday vs Jan 2025):")
+    print(
+        "\n2) Matched Congestion Fee Comparison (Jan 5-31, 2024 vs Jan 5-31, 2025 — 27 days each):"
+    )
     con.sql(
         """
         SELECT
-            congestion_period,
             borough,
-            active_days,
+            fare_segment,
+            congestion_period,
+            calendar_days,
             trip_count,
             avg_daily_trips,
             avg_fare_amount,
@@ -80,10 +83,11 @@ def print_business_insights(gold_db: Path) -> None:
             pct_trips_with_cbd_fee,
             total_cbd_fee_collected
         FROM mart_congestion_impact
-        WHERE borough IN ('Manhattan', 'Queens', 'Brooklyn')
-        ORDER BY borough, congestion_period
+        WHERE borough IN ('Manhattan', 'Queens')
+          AND congestion_period IN ('jan_2024_yoy_matched', 'jan_2025_post_cbd')
+        ORDER BY borough, fare_segment, congestion_period
         """
-    ).show()
+    ).show(max_width=200)
     con.close()
 
 

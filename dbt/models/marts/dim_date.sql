@@ -14,10 +14,12 @@ SELECT
     strftime(full_date, '%A') AS day_name,
     EXTRACT(ISODOW FROM full_date) IN (6, 7) AS is_weekend,
     CASE
-        WHEN full_date < DATE '2024-02-02' THEN 'jan_2024_yoy_baseline'
-        WHEN full_date < DATE '2025-01-01' THEN 'pre_cbd_holiday'
-        WHEN full_date < DATE '2025-01-05' THEN 'jan_2025_pre_rollout'
-        ELSE 'post_cbd'
+        WHEN full_date BETWEEN DATE '2024-01-01' AND DATE '2024-01-04' THEN 'jan_2024_new_year'
+        WHEN full_date BETWEEN DATE '2024-01-05' AND DATE '2024-01-31' THEN 'jan_2024_yoy_matched'
+        WHEN full_date BETWEEN DATE '2024-11-01' AND DATE '2024-12-31' THEN 'nov_dec_2024_holiday'
+        WHEN full_date BETWEEN DATE '2025-01-01' AND DATE '2025-01-04' THEN 'jan_2025_new_year'
+        WHEN full_date BETWEEN DATE '2025-01-05' AND DATE '2025-01-31' THEN 'jan_2025_post_cbd'
+        ELSE 'other_period'
     END AS congestion_period,
     full_date >= DATE '2025-01-05' AS is_post_congestion_fee
 FROM distinct_dates

@@ -210,7 +210,18 @@ def test_silver_cleaning_partitioning_and_gold_dbt(spark_and_cfg):
     con = duckdb.connect(str(gold_db), read_only=True)
     assert con.sql("SELECT COUNT(*) FROM fct_trips").fetchall()[0][0] == 6
     assert con.sql("SELECT COUNT(*) FROM fct_trips WHERE NOT is_passenger_count_reported").fetchall()[0][0] == 2
+    assert con.sql("SELECT SUM(cbd_congestion_fee) FROM fct_trips").fetchall()[0][0] == 1.5
     assert con.sql("SELECT COUNT(*) FROM dim_zone").fetchall()[0][0] == 2
     assert con.sql("SELECT COUNT(*) FROM dim_payment_type").fetchall()[0][0] == 7
-    assert con.sql("SELECT SUM(total_cbd_fee_collected) FROM mart_congestion_impact").fetchall()[0][0] == 1.5
+    # mart_congestion_impact excludes 2026-02 (other_period) and 2024-10-31 spillover (pickup_month != source_month)
+    assert con.sql("SELECT SUM(total_cbd_fee_collected) FROM mart_congestion_impact").fetchall()[0][0] == 0.75
+    segments = {
+        r[0]
+        for r in con.sql("SELECT DISTINCT fare_segment FROM mart_congestion_impact").fetchall()
+    }
+    assert segments == {"Flex Fare (0)", "Standard Metered (1-6)"}
+    nov_days = con.sql(
+        "SELECT MAX(calendar_days) FROM mart_congestion_impact WHERE congestion_period = 'nov_dec_2024_holiday'"
+    ).fetchall()[0][0]
+    assert nov_days == 2
     con.close()
