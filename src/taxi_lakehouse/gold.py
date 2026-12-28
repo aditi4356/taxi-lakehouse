@@ -65,7 +65,7 @@ def print_business_insights(gold_db: Path) -> None:
         """
     ).show()
 
-    print("\n2) Congestion Fee Impact (Pre-CBD vs Jan 1-4 vs Post-CBD >= Jan 5, 2025):")
+    print("\n2) Congestion Fee Impact (Jan 2024 YoY vs Nov-Dec Holiday vs Jan 2025):")
     con.sql(
         """
         SELECT

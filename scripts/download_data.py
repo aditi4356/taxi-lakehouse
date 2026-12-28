@@ -8,7 +8,7 @@ from pathlib import Path
 
 BASE_TRIP_URL = "https://d37ci6vzurychx.cloudfront.net/trip-data"
 ZONE_LOOKUP_URL = "https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv"
-DEFAULT_MONTHS = ["2024-11", "2024-12", "2025-01"]
+DEFAULT_MONTHS = ["2024-01", "2024-11", "2024-12", "2025-01"]
 
 
 def download_file(url: str, dest: Path, force: bool = False) -> Path:

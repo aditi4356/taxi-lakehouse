@@ -2,7 +2,7 @@ version: 2
 
 models:
   - name: dim_date
-    description: Calendar date dimension with congestion pricing period flags.
+    description: Calendar date dimension with congestion pricing period flags and Jan 2024 YoY baseline.
     columns:
       - name: date_key
         tests:
@@ -15,7 +15,8 @@ models:
       - name: congestion_period
         tests:
           - accepted_values:
-              values: ["pre_cbd", "jan_pre_rollout", "post_cbd"]
+              arguments:
+                values: ["jan_2024_yoy_baseline", "pre_cbd_holiday", "jan_2025_pre_rollout", "post_cbd"]
 
   - name: dim_zone
     description: NYC TLC taxi zone lookup dimension.
@@ -47,31 +48,36 @@ models:
         tests:
           - not_null
           - relationships:
-              to: ref('dim_date')
-              field: date_key
+              arguments:
+                to: ref('dim_date')
+                field: date_key
       - name: pu_location_id
         tests:
           - not_null
           - relationships:
-              to: ref('dim_zone')
-              field: location_id
+              arguments:
+                to: ref('dim_zone')
+                field: location_id
       - name: do_location_id
         tests:
           - not_null
           - relationships:
-              to: ref('dim_zone')
-              field: location_id
+              arguments:
+                to: ref('dim_zone')
+                field: location_id
       - name: payment_type_id
         tests:
           - not_null
           - relationships:
-              to: ref('dim_payment_type')
-              field: payment_type_id
+              arguments:
+                to: ref('dim_payment_type')
+                field: payment_type_id
       - name: pickup_hour
         tests:
           - not_null
           - accepted_values:
-              values: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+              arguments:
+                values: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
 
   - name: mart_zone_hour_revenue
     description: Revenue and trip volume aggregated by pickup zone and hour of day.
@@ -84,7 +90,7 @@ models:
           - not_null
 
   - name: mart_congestion_impact
-    description: Before/after comparison of the Jan 2025 Manhattan CBD congestion fee by borough.
+    description: Before/after comparison of the Jan 2025 Manhattan CBD congestion fee by borough, including Jan 2024 YoY baseline.
     columns:
       - name: congestion_period
         tests:

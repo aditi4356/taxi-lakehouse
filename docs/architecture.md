@@ -5,6 +5,7 @@
 ```mermaid
 flowchart LR
     subgraph Raw["Raw Zone (NYC TLC Parquet + CSV)"]
+        R0["yellow_tripdata_2024-01.parquet<br/>(19 cols, 2.96M rows — YoY baseline)"]
         R1["yellow_tripdata_2024-11.parquet<br/>(19 cols, 3.65M rows)"]
         R2["yellow_tripdata_2024-12.parquet<br/>(19 cols, 3.67M rows)"]
         R3["yellow_tripdata_2025-01.parquet<br/>(20 cols + cbd_congestion_fee, 3.48M rows)"]
@@ -16,24 +17,24 @@ flowchart LR
     end
 
     subgraph Silver["Silver Layer (PySpark 4.1 + Iceberg 1.12)"]
-        S1["local.silver.yellow_trips<br/>• Partitioned by months(tpep_pickup_datetime)<br/>• Standardized types & snake_case columns<br/>• Deterministic trip_id deduplication<br/>• Idempotent DELETE by source_month + append"]
-        S2["local.silver.rejected_trips<br/>• Partitioned by source_month<br/>• Quarantines dirty rows with rejection_reason"]
+        S1["local.silver.yellow_trips<br/>• Partitioned by months(tpep_pickup_datetime)<br/>• Dynamic source_month ± 1 day date bounds<br/>• Atomic overwrite(source_month == month)<br/>• Preserves 0-pax paid trips (is_passenger_count_reported)"]
+        S2["local.silver.rejected_trips<br/>• Partitioned by source_month<br/>• Quarantines bad rows + matched refund pairs"]
     end
 
-    subgraph Gold["Gold Layer (dbt + DuckDB iceberg_scan)"]
+    subgraph Gold["Gold Layer (dbt-duckdb <1.12 + iceberg_scan)"]
         G0["Staging Views<br/>stg_silver_trips / stg_rejected_trips"]
         G1["Dimensions<br/>dim_date · dim_zone · dim_payment_type"]
-        G2["Fact Table<br/>fct_trips (10.2M rows)"]
+        G2["Fact Table<br/>fct_trips (12.97M rows)"]
         G3["Business Marts<br/>mart_zone_hour_revenue<br/>mart_congestion_impact"]
     end
 
     subgraph Ops["Orchestration & Delivery"]
-        O1["Airflow DAG<br/>taxi_lakehouse_monthly (@monthly, catchup=True)"]
-        O2["Docker & Compose<br/>Python 3.12 + Java 17/21"]
-        O3["GitHub Actions CI<br/>ruff + dbt parse + pytest E2E"]
+        O1["Airflow 2.10.4 + Postgres 16 (LocalExecutor)<br/>taxi_lakehouse_monthly (@monthly, catchup=False)"]
+        O2["Docker & Compose<br/>Dockerfile + Dockerfile.airflow (Java 17 + lakehouse venv)"]
+        O3["GitHub Actions CI<br/>lakehouse-tests + airflow-dag-tests"]
     end
 
-    R1 & R2 & R3 --> B1
+    R0 & R1 & R2 & R3 --> B1
     B1 --> S1
     B1 --> S2
     S1 --> G0
@@ -47,11 +48,15 @@ flowchart LR
 
 1. **Idempotent Bronze (`overwritePartitions` by `source_month`)**:
    Loading a month twice atomically replaces only that `source_month` Iceberg partition rather than appending duplicates.
-2. **Schema Evolution (`2025-01` `cbd_congestion_fee`)**:
-   Before overwriting partitions, Bronze checks new columns in the incoming DataFrame and issues `ALTER TABLE ... ADD COLUMNS`, while also padding `NULL`s if an earlier month (19 columns) is backfilled after `2025-01` (20 columns) was already loaded.
-3. **True Event-Time Partitioning in Silver (`months(tpep_pickup_datetime)`)**:
-   Raw monthly drops contain out-of-month spillover trips (e.g., `2024-10-31` trips inside `2024-11`). Silver partitions by pickup month so October trips live in the `2024-10` partition, while deleting by `source_month` before appending keeps monthly backfills 100% idempotent across partitions.
-4. **Quarantine Instead of Silent Drops (`rejected_trips`)**:
-   Every invalid row (negative amounts, inverted timestamps, zero distance, implausible years like `2002`/`2008`, or duplicates) is routed to `local.silver.rejected_trips` with an explicit `rejection_reason`.
-5. **Zero-Copy Lakehouse Interop (Spark -> Iceberg -> DuckDB/dbt)**:
-   PySpark writes Iceberg tables and DuckDB reads them directly via `iceberg_scan(...)` inside dbt models—demonstrating open table format interoperability without intermediate file exports.
+2. **Bidirectional Schema Evolution (`2025-01` `cbd_congestion_fee`)**:
+   Before overwriting partitions, Bronze checks new columns in the incoming DataFrame and issues `ALTER TABLE ... ADD COLUMNS`, while padding typed `NULL`s if an earlier month (19 columns) is backfilled after `2025-01` (20 columns) was already loaded.
+3. **True Event-Time Partitioning + Atomic Overwrite in Silver**:
+   Silver partitions by `months(tpep_pickup_datetime)` so legitimate boundary spillover trips land in their true pickup-month partition. Reloads use a single atomic Iceberg conditional overwrite (`df.writeTo(table_name).overwrite(F.col("source_month") == source_month)`) instead of separate `DELETE` + `append` commits, so a failed rerun never leaves a month missing.
+4. **Dynamic Date Bounds & Refund Pair Quarantine**:
+   - Pickup dates are validated against `[source_month - 1 day, source_month + 1 month + 1 day)`—catching `2002`/`2008` clock resets and stray future rows (like `2025-03-23` inside `2024-12`) without rejecting `2026+` months.
+   - Positive charges matched to negative reversals are both quarantined (`refunded_original` / `refund_reversal`) so refunded trips do not inflate Gold revenue.
+   - Paid trips with `passenger_count = 0` are preserved (`passenger_count` normalized to `NULL` with `is_passenger_count_reported = false`).
+5. **YoY Congestion Baseline (`2024-01` vs `2025-01`)**:
+   Including January 2024 separates post-holiday January seasonality from the January 2025 Manhattan CBD congestion fee rollout.
+6. **Isolated Airflow + Postgres Runtime**:
+   `Dockerfile.airflow` pairs `apache/airflow:2.10.4-python3.12` and Postgres 16 (`LocalExecutor`) with OpenJDK 17 and an isolated `/opt/lakehouse-venv` to avoid dependency conflicts between Airflow and `dbt-core`/`pyspark`.

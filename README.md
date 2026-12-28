@@ -13,6 +13,7 @@ Instead of relying on a managed cloud warehouse to hide storage, ACID transactio
 ```mermaid
 flowchart LR
     subgraph Raw["Raw Zone (NYC TLC Parquet + CSV)"]
+        R0["yellow_tripdata_2024-01.parquet<br/>(19 cols, 2.96M rows — YoY baseline)"]
         R1["yellow_tripdata_2024-11.parquet<br/>(19 cols, 3.65M rows)"]
         R2["yellow_tripdata_2024-12.parquet<br/>(19 cols, 3.67M rows)"]
         R3["yellow_tripdata_2025-01.parquet<br/>(20 cols + cbd_congestion_fee, 3.48M rows)"]
@@ -20,28 +21,28 @@ flowchart LR
     end
 
     subgraph Bronze["Bronze Layer (PySpark 4.1 + Iceberg 1.12)"]
-        B1["local.bronze.yellow_trips<br/>• Partitioned by source_month<br/>• Idempotent overwritePartitions()<br/>• Auto schema evolution (ADD COLUMNS)<br/>• Adds source_file, source_month, ingested_at"]
+        B1["local.bronze.yellow_trips<br/>• Partitioned by source_month<br/>• Atomic overwritePartitions()<br/>• Auto schema evolution (ADD COLUMNS)<br/>• Adds source_file, source_month, ingested_at"]
     end
 
     subgraph Silver["Silver Layer (PySpark 4.1 + Iceberg 1.12)"]
-        S1["local.silver.yellow_trips<br/>• Partitioned by months(tpep_pickup_datetime)<br/>• Clean types & snake_case schema<br/>• Deterministic trip_id deduplication<br/>• Idempotent DELETE by source_month + append"]
-        S2["local.silver.rejected_trips<br/>• Partitioned by source_month<br/>• Quarantines bad rows with rejection_reason"]
+        S1["local.silver.yellow_trips<br/>• Partitioned by months(tpep_pickup_datetime)<br/>• Dynamic source_month ± 1 day date bounds<br/>• Atomic overwrite(source_month == month)<br/>• Preserves 0-pax paid trips (is_passenger_count_reported)"]
+        S2["local.silver.rejected_trips<br/>• Partitioned by source_month<br/>• Quarantines bad rows + matched refund pairs"]
     end
 
     subgraph Gold["Gold Layer (dbt + DuckDB iceberg_scan)"]
         G0["Staging Views<br/>stg_silver_trips / stg_rejected_trips"]
         G1["Dimensions<br/>dim_date · dim_zone · dim_payment_type"]
-        G2["Fact Table<br/>fct_trips (10.20M rows)"]
+        G2["Fact Table<br/>fct_trips (12.97M rows)"]
         G3["Business Marts<br/>mart_zone_hour_revenue<br/>mart_congestion_impact"]
     end
 
     subgraph Ops["Orchestration & Delivery"]
-        O1["Airflow DAG (taxi_lakehouse_monthly)<br/>@monthly · catchup=True · max_active_runs=1"]
-        O2["Docker & Compose<br/>Python 3.12 + Java 17"]
-        O3["GitHub Actions CI<br/>ruff + dbt parse + pytest E2E"]
+        O1["Airflow 2.10.4 + Postgres (LocalExecutor)<br/>taxi_lakehouse_monthly (@monthly, catchup=False)"]
+        O2["Docker & Compose<br/>Dockerfile + Dockerfile.airflow (Java 17 + lakehouse venv)"]
+        O3["GitHub Actions CI<br/>lakehouse-tests + airflow-dag-tests"]
     end
 
-    R1 & R2 & R3 --> B1
+    R0 & R1 & R2 & R3 --> B1
     B1 --> S1
     B1 --> S2
     S1 --> G0
@@ -60,41 +61,42 @@ See [docs/architecture.md](docs/architecture.md) for the full design rationale.
 | Tool | Role | Why It Was Chosen |
 | :--- | :--- | :--- |
 | **PySpark 4.1** | Distributed compute | Processes millions of rows cleanly in Bronze/Silver with native DataFrame APIs and Iceberg catalog integration. |
-| **Apache Iceberg 1.12** | Open table format | Brings ACID commits, snapshots, partition overwrite, row-level `DELETE`, hidden event-time partitioning, and schema evolution onto local parquet files. |
+| **Apache Iceberg 1.12** | Open table format | Brings ACID commits, snapshots, partition overwrite, conditional `overwrite()`, hidden event-time partitioning, and schema evolution onto local parquet files. |
 | **DuckDB** | Embedded analytical SQL | Explores raw parquet files in seconds without a cluster (`scripts/explore_raw.py`) and reads Silver Iceberg tables directly via `iceberg_scan()` with zero intermediate export. |
-| **dbt (`dbt-duckdb`)** | SQL transformation & testing | Builds the Gold star schema (`dim_*`, `fct_trips`, `mart_*`) in dependency order and encodes data quality assumptions as repeatable tests. |
-| **Airflow** | Workflow scheduler | Runs monthly `ensure_raw -> bronze -> silver -> gold_run -> gold_test` with retries and safe historical backfills (`catchup=True`, `max_active_runs=1`). |
-| **Docker** | Reproducible runtime | Packages Python 3.12, OpenJDK 17, Spark, DuckDB, and dbt so the pipeline runs identically across laptops and CI. |
-| **GitHub Actions** | Continuous integration | Runs `ruff`, `dbt parse`, and the full `pytest` E2E suite on every push and pull request. |
+| **dbt (`dbt-duckdb` `<1.12.0`)** | SQL transformation & testing | Builds the Gold star schema (`dim_*`, `fct_trips`, `mart_*`) in dependency order and encodes data quality assumptions as repeatable tests. Pinned `<1.12.0` to install pure PyPI wheels cleanly in Docker without external sdist download hooks. |
+| **Airflow 2.10.4 + Postgres** | Workflow scheduler | Runs monthly `ensure_raw -> bronze -> silver -> gold_run -> gold_test` with `LocalExecutor` on Postgres, explicit optional `Param("month")`, `catchup=False`, and `max_active_runs=1` for safe backfills. |
+| **Docker** | Reproducible runtime | `Dockerfile` runs the lakehouse & tests; `Dockerfile.airflow` adds OpenJDK 17 and an isolated `/opt/lakehouse-venv` so Airflow and PySpark/dbt never clash on dependencies. |
+| **GitHub Actions** | Continuous integration | Runs two parallel jobs on every push/PR: `lakehouse-tests` (`ruff`, `dbt parse`, Spark/Iceberg/dbt E2E) and `airflow-dag-tests` (real Airflow `DagBag` + template rendering). |
 
-> **Python Version Note (dbt Compatibility):** `dbt-core` / `dbt-duckdb` rely on `protobuf`, `pydantic`, and `dbt-extractor` native wheels that do **not** yet support Python 3.14. This project pins `requires-python = ">=3.10,<3.13"` and uses **Python 3.12** in both local virtualenvs and `Dockerfile`.
+> **Python Version Note (dbt Compatibility):** `dbt-core` / `dbt-duckdb` rely on native wheels that do **not** yet support Python 3.14. This project pins `requires-python = ">=3.10,<3.13"` and uses **Python 3.12** everywhere.
 
 ---
 
 ## Step 1: Raw Data Exploration Findings
 
-Running `python scripts/explore_raw.py` with DuckDB across the three NYC TLC Yellow Taxi files (`2024-11`, `2024-12`, `2025-01`) revealed:
+Running `python scripts/explore_raw.py` with DuckDB across the four NYC TLC Yellow Taxi files (`2024-01`, `2024-11`, `2024-12`, `2025-01` — **13,754,590** total rows) revealed:
 
-| Metric | `2024-11` | `2024-12` | `2025-01` |
-| :--- | ---: | ---: | ---: |
-| **Columns** | 19 | 19 | **20** (`+cbd_congestion_fee`) |
-| **Total rows** | 3,646,369 | 3,668,371 | 3,475,226 |
-| **Pickup min -> max** | `2002-12-31` -> `2024-12-01` | `2008-12-31` -> `2025-03-23` | `2024-12-31` -> `2025-02-01` |
-| **Out-of-month pickups** | 50 | 34 | 22 |
-| **`dropoff < pickup`** | 1,078 | 99 | 124 |
-| **`NULL passenger_count`** | 373,674 | 326,291 | 540,149 |
-| **`payment_type = 0` (Flex Fare)** | 373,674 | 326,291 | 540,149 |
-| **`passenger_count <= 0`** | 28,370 | 30,397 | 24,656 |
-| **`trip_distance <= 0`** | 68,315 | 75,450 | 90,893 |
-| **`trip_distance > 500 mi`** | 95 | 83 | 118 |
-| **Negative `fare` / `total`** | 71,771 | 79,020 | 144,439 |
-| **Zero `fare` & `total`** | 470 | 578 | 527 |
-| **`cbd_congestion_fee > 0`** | — | — | **2,246,495** (\$1,679,956.50) |
+| Metric | `2024-01` | `2024-11` | `2024-12` | `2025-01` |
+| :--- | ---: | ---: | ---: | ---: |
+| **Columns** | 19 | 19 | 19 | **20** (`+cbd_congestion_fee`) |
+| **Total rows** | 2,964,624 | 3,646,369 | 3,668,371 | 3,475,226 |
+| **Pickup min -> max** | `2002-12-31` -> `2024-02-01` | `2002-12-31` -> `2024-12-01` | `2008-12-31` -> `2025-03-23` | `2024-12-31` -> `2025-02-01` |
+| **Out-of-month pickups** | 18 | 50 | 34 | 22 |
+| **`dropoff < pickup`** | 56 | 1,078 | 99 | 124 |
+| **`NULL passenger_count`** | 140,162 | 373,674 | 326,291 | 540,149 |
+| **`payment_type = 0` (Flex)** | 140,162 | 373,674 | 326,291 | 540,149 |
+| **`passenger_count <= 0`** | 31,465 | 28,370 | 30,397 | 24,656 |
+| **`trip_distance <= 0`** | 60,371 | 68,315 | 75,450 | 90,893 |
+| **`trip_distance > 500 mi`** | 25 | 95 | 83 | 118 |
+| **Negative `fare` / `total`** | 37,568 | 71,771 | 79,020 | 144,439 |
+| **Zero `fare` & `total`** | 416 | 470 | 578 | 527 |
+| **`cbd_congestion_fee > 0`** | — | — | — | **2,246,495** (\$1,679,956.50) |
 
-Key findings that directly shaped Bronze, Silver, and Gold:
+Key findings that shaped Bronze, Silver, and Gold:
 1. **Schema Evolution (`cbd_congestion_fee`):** `2025-01` introduces `cbd_congestion_fee DOUBLE` (Manhattan's Congestion Relief Zone toll rolled out Jan 5, 2025; first nonzero charges appear late Jan 4).
-2. **`NULL passenger_count` == `payment_type = 0`:** In every file, `NULL passenger_count` matches `payment_type = 0` (Flex Fare / e-hail) 1-for-1. Naively dropping `passenger_count IS NULL` would discard 10–15% of valid trips; Silver allows `NULL passenger_count` when `payment_type = 0` and rejects `<= 0` or `> 9` (or `NULL` on standard metered trips).
-3. **Out-of-Month & Clock-Skew Timestamps:** Files contain both legitimate midnight/boundary spillover (e.g., 34 valid `2024-10` trips inside `2024-11`) and corrupted meter clocks (`2002`, `2008`).
+2. **`NULL passenger_count` == `payment_type = 0` & Paid `0`-Passenger Trips:** In every file, `NULL passenger_count` matches `payment_type = 0` (Flex Fare / e-hail) 1-for-1, and ~25k–31k rows/month have `passenger_count = 0` despite valid fares and distances. Silver normalizes `0 -> NULL` and exposes `is_passenger_count_reported` instead of discarding valid revenue.
+3. **Matched Refund Pairs:** Dropping only negative rows leaves the original positive charge in revenue (`+$20.50` / `-$20.50` nets to `$20.50` instead of `$0`). Silver pairs matching positive/negative records on `(vendor_id, pickup, dropoff, pu_location_id, do_location_id, |fare|, |total|)` and quarantines **both** sides.
+4. **Out-of-Month & Stray Future Dates:** Files contain both legitimate 1-day midnight boundary spillover (e.g., `2024-10-31` in `2024-11`) and stray corrupted/future dates (`2002`, `2008`, and `2025-03-23` inside `2024-12`). Silver validates dynamically against `[source_month - 1 day, source_month + 1 month + 1 day)` so 2026+ months are never rejected.
 
 ---
 
@@ -103,37 +105,59 @@ Key findings that directly shaped Bronze, Silver, and Gold:
 ### Bronze (`src/taxi_lakehouse/bronze.py`)
 - **Zero-transformation landing:** Loads raw parquet as-is into `local.bronze.yellow_trips`, adding `source_file`, `source_month`, and `ingested_at`.
 - **Idempotency:** Partitioned by `source_month` and written with Iceberg `.overwritePartitions()`. Running Bronze twice for the same month atomically replaces only that month's partition—zero duplicates.
-- **Bidirectional Schema Evolution:** When `2025-01` arrives with `cbd_congestion_fee`, Bronze runs `ALTER TABLE local.bronze.yellow_trips ADD COLUMNS (...)` before writing. If an older 19-column month (`2024-11`) is later backfilled, missing columns are padded with typed `NULL`s so partition overwrites never fail.
+- **Bidirectional Schema Evolution:** When `2025-01` arrives with `cbd_congestion_fee`, Bronze runs `ALTER TABLE local.bronze.yellow_trips ADD COLUMNS (...)` before writing. If an older 19-column month (`2024-01`, `2024-11`) is backfilled later, missing columns are padded with typed `NULL`s so partition overwrites never fail.
 
 ### Silver (`src/taxi_lakehouse/silver.py`)
-- **True Event-Time Partitioning:** `local.silver.yellow_trips` uses Iceberg hidden partitioning `partitioning.months("tpep_pickup_datetime")`. Valid `2024-10` trips arriving inside the `2024-11` file automatically land in the **`2024-10`** partition rather than November.
-- **Backfill-Safe Idempotency:** Because rows from one `source_month` file can span multiple `pickup_month` partitions, Silver executes `DELETE FROM <table_name> WHERE source_month = '<YYYY-MM>'` inside Iceberg before appending—safely replacing every row from a re-run file across all affected pickup partitions.
-- **Quarantine Table (`local.silver.rejected_trips`):** Bad rows are never silently dropped. Across all three months (**10,789,966** raw rows):
-  - **10,203,543** valid rows landed in `local.silver.yellow_trips`
-  - **586,423** rows were quarantined in `local.silver.rejected_trips` (`negative_amount`: 269,315; `non_positive_distance`: 234,642; `invalid_passenger_count`: 80,016; `dropoff_before_pickup`: 1,301; `zero_fare_and_total`: 795; `extreme_distance`: 295; `implausible_duration`: 50; `implausible_pickup_date`: 6; `extreme_amount`: 3; plus `duplicate_trip` deduplication via `ROW_NUMBER()` over deterministic `trip_id`).
+- **True Event-Time Partitioning:** `local.silver.yellow_trips` uses Iceberg hidden partitioning `partitioning.months("tpep_pickup_datetime")`. Valid spillover trips automatically land in their true pickup-month partition.
+- **Atomic Backfill-Safe Idempotency:** Because rows from one `source_month` file can span multiple `pickup_month` partitions, Silver writes with a single atomic Iceberg conditional overwrite:
+  `df.writeTo(table_name).overwrite(F.col("source_month") == source_month)`.
+  Unlike separate `DELETE` + `append` statements, readers never see a missing month if a job fails mid-write—verified both by E2E snapshot assertions and when re-running a timed-out `2025-01` load.
+- **Dynamic Date Window:** Validates `pickup_date` relative to each row's `source_month` (`±1 day` boundary spillover) rather than hardcoded year cutoffs.
+- **Quarantine Table (`local.silver.rejected_trips`):** Across all four months (**13,754,590** raw rows):
+  - **12,973,655** valid rows landed in `local.silver.yellow_trips` (`2024-01`: 2,842,265; `2024-11`: 3,461,713; `2024-12`: 3,463,558; `2025-01`: 3,206,119), including **1,264,453** trips with `is_passenger_count_reported = false`.
+  - **780,935** rows were quarantined in `local.silver.rejected_trips` (`2024-01`: 122,359; `2024-11`: 184,656; `2024-12`: 204,813; `2025-01`: 269,107):
+    - `non_positive_distance`: **295,009**
+    - `refund_reversal`: **179,778** (matched negative leg)
+    - `refunded_original`: **179,778** (matched positive leg)
+    - `negative_amount`: **123,684** (unmatched reversals)
+    - `dropoff_before_pickup`: **1,357**
+    - `zero_fare_and_total`: **924**
+    - `extreme_distance`: **320**
+    - `implausible_duration`: **66**
+    - `implausible_pickup_date`: **16**
+    - `extreme_amount`: **3**
 
 ---
 
 ## Step 4: Gold Star Schema & Business Answers
 
-Gold models in `dbt/` read Silver Iceberg tables directly via DuckDB's `iceberg_scan()`—no intermediate CSV/Parquet export needed:
-
-- **Dimensions:** `dim_date` (with `congestion_period`), `dim_zone` (from `taxi_zone_lookup.csv`), `dim_payment_type`
-- **Fact:** `fct_trips` (`10,203,543` rows)
+Gold models in `dbt/` read Silver Iceberg tables directly via DuckDB's `iceberg_scan()`:
+- **Dimensions:** `dim_date` (`jan_2024_yoy_baseline`, `pre_cbd_holiday`, `jan_2025_pre_rollout`, `post_cbd`), `dim_zone`, `dim_payment_type`
+- **Fact:** `fct_trips` (**12,973,655** rows, including `is_passenger_count_reported`)
 - **Marts:** `mart_zone_hour_revenue`, `mart_congestion_impact`
-- **Automated Tests (30 dbt tests, all passing):**
-  - Generic tests: `unique`, `not_null`, `accepted_values`, and `relationships` FKs on all dimensions and `fct_trips`.
-  - Step 1 singular tests in `dbt/tests/`: `assert_no_negative_amounts.sql`, `assert_valid_trip_timestamps.sql`, `assert_positive_distance.sql`, and `assert_cbd_fee_only_after_jan_2025.sql`.
+- **Automated Tests (38/38 dbt build items passing, 0 warnings):**
+  - Generic tests (using dbt 1.11+ `arguments:` syntax): `unique`, `not_null`, `accepted_values`, `relationships`.
+  - Singular tests in `dbt/tests/`: `assert_no_negative_amounts.sql`, `assert_valid_trip_timestamps.sql` (dynamic `source_month ± 1 day` check), `assert_positive_distance.sql`, and `assert_cbd_fee_only_after_jan_2025.sql`.
 
-### Business Question Results (Nov 2024 – Jan 2025)
+### Business Question Results (Including Jan 2024 YoY Baseline)
 
 1. **Which zones and hours earn the most?**
-   - **Overall Top Revenue:** **Queens — JFK Airport** dominates total revenue across afternoon/evening arrival peaks, led by **16:00** (**\$3,145,822.98** across 35,158 trips at **\$89.48/trip**), followed by 15:00 (\$2.71M) and 20:00 (\$2.69M).
-   - **Top Manhattan Zone & Hour:** **Midtown Center at 17:00** (**\$1,063,889.56**, 40,020 trips, \$26.58/trip) and **18:00** (**\$1,054,558.20**, 41,783 trips — highest Manhattan hourly volume), followed by **Upper East Side South** at 17:00–18:00.
+   - **Overall Top Revenue:** **Queens — JFK Airport** leads total revenue across afternoon/evening arrival peaks, topped by **16:00** (**\$3,982,143.27**, 44,430 trips at **\$89.63/trip**), followed by 15:00 (\$3.37M) and 20:00 (\$3.34M).
+   - **Top Manhattan Zone & Hour:** **Midtown Center at 17:00** (**\$1,371,088.90**, 52,510 trips, \$26.11/trip) and **18:00** (**\$1,361,855.25**, 54,878 trips), followed by **Upper East Side South at 17:00** (\$1.09M).
 
 2. **What changed after the January 2025 congestion fee?**
-   - **Adoption & Collection:** After the Jan 5, 2025 rollout (`post_cbd`), **77.83%** of Manhattan pickups, **40.90%** of Queens pickups, and **18.61%** of Brooklyn pickups included `cbd_congestion_fee`, collecting **\$1.59M+** across clean trips (\$1.51M from Manhattan alone).
-   - **Fares & Volume:** Average Manhattan `total_amount` moved from **\$24.51** (`pre_cbd`, Nov–Dec holiday peak) to **\$23.05** (`jan_pre_rollout`, Jan 1–4) and **\$22.73** (`post_cbd`, Jan 5+), reflecting seasonal January post-holiday shorter trips despite the added \$0.75 per-trip congestion fee.
+   Comparing **Manhattan** across all four periods shows why the **Jan 2024 YoY baseline** matters:
+
+   | Period | Active Days* | Avg Daily Trips | Avg Fare | Avg Tip | Avg Total | % with CBD Fee | CBD Collected |
+   | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+   | `jan_2024_yoy_baseline` | 33 | 77,289.2 | \$14.92 | \$2.93 | \$22.79 | 0.00% | \$0.00 |
+   | `pre_cbd_holiday` (Nov–Dec 2024) | 62 | 99,622.5 | \$16.57 | \$3.05 | \$24.54 | 0.00% | \$0.00 |
+   | `jan_2025_pre_rollout` (Jan 1–4) | 4 | 73,554.3 | \$15.39 | \$2.82 | \$23.06 | 0.11% | \$250.50 |
+   | `post_cbd` (Jan 5+ 2025) | 28 | 91,993.5 | \$14.59 | \$2.74 | \$22.76 | **77.80%** | **\$1,502,924.25** |
+
+   - *Note: `±1 day` midnight boundary spillover trips add 1–2 partial edge dates to `jan_2024_yoy_baseline` (33) and `post_cbd` (28).*
+   - Comparing Nov–Dec to January alone makes volume look *down* (`-7.7%` daily trips, `-\$1.78` avg total) due to holiday seasonality. Against **Jan 2024**, post-CBD daily Manhattan trips were actually **+19.0% higher** and average total fare was virtually flat (**\$22.79 -> \$22.76**).
+   - Across all boroughs, clean trips collected **\$1,584,453.75** in `cbd_congestion_fee` (**77.80%** of Manhattan, **41.44%** of Queens, and **18.62%** of Brooklyn post-CBD trips).
 
 ---
 
@@ -148,27 +172,32 @@ python3.12 -m venv .venv
 # 0. Smoke test Spark + Iceberg
 .venv/bin/python smoke_test.py
 
-# 1. Download & explore raw data
+# 1. Download & explore all 4 months (incl. Jan 2024 YoY baseline)
 make download
 make explore
 
 # 2-4. Run full Bronze -> Silver -> Gold pipeline & business insights
 make pipeline
 
-# Lint & test
+# Lint & lakehouse E2E tests
 make lint
-make test
+.venv/bin/pytest -v --ignore=tests/test_dag.py
+
+# Real Airflow DAG + template rendering tests (isolated venv)
+python3.12 -m venv .venv-airflow
+.venv-airflow/bin/pip install "apache-airflow==2.10.4" pytest \
+  --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-2.10.4/constraints-3.12.txt"
+.venv-airflow/bin/pytest -v tests/test_dag.py
 ```
 
-### Airflow Orchestration & Backfill
-The DAG [dags/taxi_lakehouse_dag.py](dags/taxi_lakehouse_dag.py) (`taxi_lakehouse_monthly`) runs `@monthly` with `catchup=True` and `max_active_runs=1`:
+### Airflow + Postgres in Docker
+[docker-compose.yml](docker-compose.yml) runs `LocalExecutor` against **Postgres 16** using [Dockerfile.airflow](Dockerfile.airflow) (OpenJDK 17 + isolated `/opt/lakehouse-venv` containing PySpark, DuckDB, dbt, and `taxi-lakehouse`):
 ```bash
-# Safe historical backfill for Nov 2024 - Jan 2025
-airflow dags backfill -s 2024-11-01 -e 2025-01-01 taxi_lakehouse_monthly
-```
+docker compose up -d airflow-db
+docker compose run --rm airflow bash -c "airflow db migrate && airflow dags list-import-errors && airflow tasks render taxi_lakehouse_monthly bronze_ingest 2024-11-01"
+docker compose up -d airflow
 
-### Docker
-```bash
-docker compose build
-docker compose run --rm lakehouse pytest -v
+# Safe historical backfill (catchup=False by default)
+docker compose exec airflow airflow dags backfill -s 2024-11-01 -e 2025-01-01 taxi_lakehouse_monthly
 ```
+Verified end-to-end inside Docker with `airflow tasks test taxi_lakehouse_monthly bronze_ingest 2024-11-01` executing PySpark + Iceberg and returning `SUCCESS`.

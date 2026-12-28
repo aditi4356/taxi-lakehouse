@@ -12,7 +12,7 @@ from pathlib import Path
 
 import duckdb
 
-DEFAULT_MONTHS = ["2024-11", "2024-12", "2025-01"]
+DEFAULT_MONTHS = ["2024-01", "2024-11", "2024-12", "2025-01"]
 
 
 def explore_files(raw_dir: Path, months: list[str]) -> dict:

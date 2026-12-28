@@ -1,7 +1,7 @@
 PYTHON ?= .venv/bin/python
 PYTEST ?= .venv/bin/pytest
 RUFF ?= .venv/bin/ruff
-MONTHS ?= 2024-11 2024-12 2025-01
+MONTHS ?= 2024-01 2024-11 2024-12 2025-01
 
 .PHONY: download explore bronze silver gold pipeline test lint clean
 

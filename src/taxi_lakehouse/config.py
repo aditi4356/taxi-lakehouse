@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ICEBERG_PACKAGE = "org.apache.iceberg:iceberg-spark-runtime-4.1_2.13:1.12.0"
-DEFAULT_MONTHS = ["2024-11", "2024-12", "2025-01"]
+DEFAULT_MONTHS = ["2024-01", "2024-11", "2024-12", "2025-01"]
 
 
 @dataclass(frozen=True)
