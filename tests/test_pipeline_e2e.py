@@ -62,12 +62,17 @@ def spark_and_cfg(tmp_path_factory):
         """
     )
 
-    # Jan 2025 fixture (20 cols — adds cbd_congestion_fee)
+    # Jan 2025 fixture (20 cols — adds cbd_congestion_fee):
+    # - 1 clean Standard Metered trip (+0.75 cbd)
+    # - 1 paid Flex Fare trip with negative back-calculated fare_amount (-4.75) and positive total_amount (7.46, +0.75 cbd) -> MUST BE KEPT
+    # - 1 genuinely negative Flex Fare row (fare=-4.0, total=-2.05) -> MUST BE REJECTED as negative_amount
     con.execute(
         f"""
         COPY (
             SELECT * FROM (VALUES
-                (1, TIMESTAMP '2025-01-06 09:00:00', TIMESTAMP '2025-01-06 09:20:00', 2::BIGINT, 3.0::DOUBLE, 1::BIGINT, 'N', 161, 237, 1::BIGINT, 18.0::DOUBLE, 1.0::DOUBLE, 0.5::DOUBLE, 4.0::DOUBLE, 0.0::DOUBLE, 1.0::DOUBLE, 25.25::DOUBLE, 2.5::DOUBLE, 0.0::DOUBLE, 0.75::DOUBLE)
+                (1, TIMESTAMP '2025-01-06 09:00:00', TIMESTAMP '2025-01-06 09:20:00', 2::BIGINT, 3.0::DOUBLE, 1::BIGINT, 'N', 161, 237, 1::BIGINT, 18.0::DOUBLE, 1.0::DOUBLE, 0.5::DOUBLE, 4.0::DOUBLE, 0.0::DOUBLE, 1.0::DOUBLE, 25.25::DOUBLE, 2.5::DOUBLE, 0.0::DOUBLE, 0.75::DOUBLE),
+                (2, TIMESTAMP '2025-01-21 07:42:36', TIMESTAMP '2025-01-21 08:00:30', NULL::BIGINT, 2.1::DOUBLE, NULL::BIGINT, NULL, 161, 237, 0::BIGINT, -4.75::DOUBLE, 0.0::DOUBLE, 0.5::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 1.0::DOUBLE, 7.46::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, 0.75::DOUBLE),
+                (2, TIMESTAMP '2025-01-08 04:09:56', TIMESTAMP '2025-01-08 04:33:58', NULL::BIGINT, 1.5::DOUBLE, NULL::BIGINT, NULL, 161, 237, 0::BIGINT, -4.0::DOUBLE, 0.0::DOUBLE, 0.5::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 1.0::DOUBLE, -2.05::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, 0.0::DOUBLE)
             ) AS t(
                 VendorID, tpep_pickup_datetime, tpep_dropoff_datetime,
                 passenger_count, trip_distance, RatecodeID, store_and_fwd_flag,
@@ -122,7 +127,7 @@ def test_bronze_idempotency_and_schema_evolution(spark_and_cfg):
 
     # Load 2025-01 (20 cols) -> schema evolves with cbd_congestion_fee
     count_jan = ingest_bronze_month(spark, "2025-01", cfg)
-    assert count_jan == 1
+    assert count_jan == 3
     assert "cbd_congestion_fee" in spark.table(cfg.bronze_table).columns
 
     # Load 2026-02 (20 cols) -> verifies future years work end-to-end
@@ -132,7 +137,7 @@ def test_bronze_idempotency_and_schema_evolution(spark_and_cfg):
     # Backfill 2024-11 AFTER 2025-01 schema evolution -> works & stays idempotent
     count_backfill = ingest_bronze_month(spark, "2024-11", cfg)
     assert count_backfill == 12
-    assert spark.table(cfg.bronze_table).count() == 14
+    assert spark.table(cfg.bronze_table).count() == 16
 
 
 def test_silver_cleaning_partitioning_and_gold_dbt(spark_and_cfg):
@@ -154,8 +159,8 @@ def test_silver_cleaning_partitioning_and_gold_dbt(spark_and_cfg):
     assert snaps_after[-1]["operation"] == "overwrite"
 
     valid_jan, rej_jan = transform_silver_month(spark, "2025-01", cfg)
-    assert valid_jan == 1
-    assert rej_jan == 0
+    assert valid_jan == 2
+    assert rej_jan == 1
 
     # 2026-02 trip in a 2026-02 file must be accepted (no hardcoded 2026 cutoff)
     valid_2026, rej_2026 = transform_silver_month(spark, "2026-02", cfg)
@@ -163,10 +168,26 @@ def test_silver_cleaning_partitioning_and_gold_dbt(spark_and_cfg):
     assert rej_2026 == 0
 
     silver_df = spark.table(cfg.silver_table)
-    assert silver_df.count() == 6
+    assert silver_df.count() == 7
     # Out-of-month Oct trip from 2024-11 file is tagged with pickup_month = 2024-10
     oct_rows = silver_df.filter(F.col("pickup_month") == "2024-10").count()
     assert oct_rows == 1
+
+    # Verify paid Flex Fare row (fare=-4.75, total=7.46) was kept in Silver
+    paid_flex = silver_df.filter(F.col("total_amount") == 7.46).collect()
+    assert len(paid_flex) == 1
+    assert paid_flex[0]["fare_amount"] == -4.75
+    assert paid_flex[0]["payment_type"] == 0
+
+    # Verify genuinely negative Flex Fare row (total=-2.05) was rejected as negative_amount
+    neg_flex = (
+        spark.table(cfg.rejected_table)
+        .filter(F.col("total_amount") == -2.05)
+        .select("rejection_reason")
+        .collect()
+    )
+    assert len(neg_flex) == 1
+    assert neg_flex[0]["rejection_reason"] == "negative_amount"
 
     # Verify zero-passenger paid trip was preserved with passenger_count=NULL and flag=False
     zero_pax = silver_df.filter(F.col("total_amount") == 17.0).collect()
@@ -208,13 +229,13 @@ def test_silver_cleaning_partitioning_and_gold_dbt(spark_and_cfg):
     run_dbt(action="build", dbt_dir=dbt_dir, config=cfg, gold_db=gold_db)
 
     con = duckdb.connect(str(gold_db), read_only=True)
-    assert con.sql("SELECT COUNT(*) FROM fct_trips").fetchall()[0][0] == 6
-    assert con.sql("SELECT COUNT(*) FROM fct_trips WHERE NOT is_passenger_count_reported").fetchall()[0][0] == 2
-    assert con.sql("SELECT SUM(cbd_congestion_fee) FROM fct_trips").fetchall()[0][0] == 1.5
+    assert con.sql("SELECT COUNT(*) FROM fct_trips").fetchall()[0][0] == 7
+    assert con.sql("SELECT COUNT(*) FROM fct_trips WHERE NOT is_passenger_count_reported").fetchall()[0][0] == 3
+    assert con.sql("SELECT SUM(cbd_congestion_fee) FROM fct_trips").fetchall()[0][0] == 2.25
     assert con.sql("SELECT COUNT(*) FROM dim_zone").fetchall()[0][0] == 2
     assert con.sql("SELECT COUNT(*) FROM dim_payment_type").fetchall()[0][0] == 7
     # mart_congestion_impact excludes 2026-02 (other_period) and 2024-10-31 spillover (pickup_month != source_month)
-    assert con.sql("SELECT SUM(total_cbd_fee_collected) FROM mart_congestion_impact").fetchall()[0][0] == 0.75
+    assert con.sql("SELECT SUM(total_cbd_fee_collected) FROM mart_congestion_impact").fetchall()[0][0] == 1.5
     segments = {
         r[0]
         for r in con.sql("SELECT DISTINCT fare_segment FROM mart_congestion_impact").fetchall()

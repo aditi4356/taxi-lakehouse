@@ -120,8 +120,18 @@ def apply_quality_rules(normalized_df: DataFrame) -> tuple[DataFrame, DataFrame]
         F.coalesce(F.abs(F.col("fare_amount")).cast(StringType()), F.lit("")),
         F.coalesce(F.abs(F.col("total_amount")).cast(StringType()), F.lit("")),
     )
-    is_neg = (fare_nn < 0.0) | (total_nn < 0.0)
+    is_flex = F.coalesce(F.col("payment_type"), F.lit(-1)) == 0
+    is_neg = F.when(is_flex, total_nn < 0.0).otherwise((fare_nn < 0.0) | (total_nn < 0.0))
     nonzero_amt = (fare_nn != 0.0) | (total_nn != 0.0)
+
+    flex_neg_cond = is_flex & (
+        (total_nn < 0.0)
+        | (F.coalesce(F.col("tip_amount"), F.lit(0.0)) < 0.0)
+        | (F.coalesce(F.col("tolls_amount"), F.lit(0.0)) < 0.0)
+        | (F.coalesce(F.col("cbd_congestion_fee"), F.lit(0.0)) < 0.0)
+    )
+    std_neg_cond = (~is_flex) & (min_money_expr < 0.0)
+    neg_money_cond = flex_neg_cond | std_neg_cond
 
     w_refund = Window.partitionBy("_refund_key")
     w_refund_sign = Window.partitionBy("_refund_key", "_is_neg").orderBy(
@@ -180,9 +190,9 @@ def apply_quality_rules(normalized_df: DataFrame) -> tuple[DataFrame, DataFrame]
             (~F.col("_is_neg")) & (F.col("_sign_rn") <= F.col("_matched_pairs")),
             F.lit("refunded_original"),
         )
-        .when(min_money_expr < 0.0, F.lit("negative_amount"))
+        .when(neg_money_cond, F.lit("negative_amount"))
         .when(
-            (F.col("fare_amount") == 0) & (F.col("total_amount") == 0),
+            (fare_nn <= 0.0) & (total_nn == 0.0),
             F.lit("zero_fare_and_total"),
         )
         .when(
