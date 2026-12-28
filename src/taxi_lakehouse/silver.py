@@ -25,11 +25,15 @@ def normalize_bronze_frame(bronze_df: DataFrame) -> DataFrame:
     pickup_ts = F.col("tpep_pickup_datetime").cast(TimestampType())
     dropoff_ts = F.col("tpep_dropoff_datetime").cast(TimestampType())
 
+    raw_pax = F.col("passenger_count").cast(IntegerType())
     normalized = bronze_df.select(
         F.col("VendorID").cast(IntegerType()).alias("vendor_id"),
         pickup_ts.alias("tpep_pickup_datetime"),
         dropoff_ts.alias("tpep_dropoff_datetime"),
-        F.col("passenger_count").cast(IntegerType()).alias("passenger_count"),
+        F.when(raw_pax == 0, F.lit(None).cast(IntegerType()))
+        .otherwise(raw_pax)
+        .alias("passenger_count"),
+        (F.coalesce(raw_pax, F.lit(0)) > 0).alias("is_passenger_count_reported"),
         F.col("trip_distance").cast(DoubleType()).alias("trip_distance"),
         F.col("RatecodeID").cast(IntegerType()).alias("ratecode_id"),
         F.col("store_and_fwd_flag").cast(StringType()).alias("store_and_fwd_flag"),
@@ -90,9 +94,12 @@ def normalize_bronze_frame(bronze_df: DataFrame) -> DataFrame:
 
 def apply_quality_rules(normalized_df: DataFrame) -> tuple[DataFrame, DataFrame]:
     """Split normalized rows into (valid_silver_df, rejected_df with rejection_reason)."""
+    fare_nn = F.coalesce(F.col("fare_amount"), F.lit(0.0))
+    total_nn = F.coalesce(F.col("total_amount"), F.lit(0.0))
+
     min_money_expr = F.least(
-        F.coalesce(F.col("fare_amount"), F.lit(0.0)),
-        F.coalesce(F.col("total_amount"), F.lit(0.0)),
+        fare_nn,
+        total_nn,
         F.coalesce(F.col("tip_amount"), F.lit(0.0)),
         F.coalesce(F.col("tolls_amount"), F.lit(0.0)),
         F.coalesce(F.col("extra"), F.lit(0.0)),
@@ -101,6 +108,41 @@ def apply_quality_rules(normalized_df: DataFrame) -> tuple[DataFrame, DataFrame]
         F.coalesce(F.col("congestion_surcharge"), F.lit(0.0)),
         F.coalesce(F.col("airport_fee"), F.lit(0.0)),
         F.coalesce(F.col("cbd_congestion_fee"), F.lit(0.0)),
+    )
+
+    refund_key = F.concat_ws(
+        "|",
+        F.coalesce(F.col("vendor_id").cast(StringType()), F.lit("")),
+        F.coalesce(F.col("tpep_pickup_datetime").cast(StringType()), F.lit("")),
+        F.coalesce(F.col("tpep_dropoff_datetime").cast(StringType()), F.lit("")),
+        F.coalesce(F.col("pu_location_id").cast(StringType()), F.lit("")),
+        F.coalesce(F.col("do_location_id").cast(StringType()), F.lit("")),
+        F.coalesce(F.abs(F.col("fare_amount")).cast(StringType()), F.lit("")),
+        F.coalesce(F.abs(F.col("total_amount")).cast(StringType()), F.lit("")),
+    )
+    is_neg = (fare_nn < 0.0) | (total_nn < 0.0)
+    nonzero_amt = (fare_nn != 0.0) | (total_nn != 0.0)
+
+    w_refund = Window.partitionBy("_refund_key")
+    w_refund_sign = Window.partitionBy("_refund_key", "_is_neg").orderBy(
+        F.col("ingested_at").asc(),
+        F.col("source_file").asc(),
+    )
+
+    paired = (
+        normalized_df.withColumn("_refund_key", refund_key)
+        .withColumn("_is_neg", is_neg)
+        .withColumn(
+            "_matched_pairs",
+            F.when(
+                nonzero_amt,
+                F.least(
+                    F.sum(F.when(F.col("_is_neg"), 1).otherwise(0)).over(w_refund),
+                    F.sum(F.when(~F.col("_is_neg"), 1).otherwise(0)).over(w_refund),
+                ),
+            ).otherwise(F.lit(0)),
+        )
+        .withColumn("_sign_rn", F.row_number().over(w_refund_sign))
     )
 
     month_start = F.to_date(F.concat(F.col("source_month"), F.lit("-01")))
@@ -130,6 +172,14 @@ def apply_quality_rules(normalized_df: DataFrame) -> tuple[DataFrame, DataFrame]
             F.lit("non_positive_distance"),
         )
         .when(F.col("trip_distance") > 500.0, F.lit("extreme_distance"))
+        .when(
+            F.col("_is_neg") & (F.col("_sign_rn") <= F.col("_matched_pairs")),
+            F.lit("refund_reversal"),
+        )
+        .when(
+            (~F.col("_is_neg")) & (F.col("_sign_rn") <= F.col("_matched_pairs")),
+            F.lit("refunded_original"),
+        )
         .when(min_money_expr < 0.0, F.lit("negative_amount"))
         .when(
             (F.col("fare_amount") == 0) & (F.col("total_amount") == 0),
@@ -140,20 +190,17 @@ def apply_quality_rules(normalized_df: DataFrame) -> tuple[DataFrame, DataFrame]
             F.lit("extreme_amount"),
         )
         .when(
-            (
-                F.col("passenger_count").isNotNull()
-                & ((F.col("passenger_count") <= 0) | (F.col("passenger_count") > 9))
-            )
-            | (F.col("passenger_count").isNull() & (F.col("payment_type") != 0)),
+            F.col("passenger_count").isNotNull()
+            & ((F.col("passenger_count") < 0) | (F.col("passenger_count") > 9)),
             F.lit("invalid_passenger_count"),
         )
     )
 
-    tagged = normalized_df.withColumn("_rule_reason", rule_reason).withColumn(
+    tagged = paired.withColumn("_rule_reason", rule_reason).withColumn(
         "silver_processed_at", F.current_timestamp()
     )
 
-    dedup_window = Window.partitionBy("trip_id").orderBy(
+    dedup_window = Window.partitionBy("trip_id", F.col("_rule_reason").isNull()).orderBy(
         F.col("ingested_at").asc(),
         F.col("source_file").asc(),
     )
@@ -166,7 +213,7 @@ def apply_quality_rules(normalized_df: DataFrame) -> tuple[DataFrame, DataFrame]
                 F.when(F.col("_rn") > 1, F.lit("duplicate_trip")),
             ),
         )
-        .drop("_rule_reason", "_rn")
+        .drop("_refund_key", "_is_neg", "_matched_pairs", "_sign_rn", "_rule_reason", "_rn")
     )
 
     valid_df = with_reason.filter(F.col("rejection_reason").isNull()).drop("rejection_reason")

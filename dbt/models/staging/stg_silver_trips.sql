@@ -8,6 +8,7 @@ SELECT
     pickup_hour,
     trip_duration_minutes,
     passenger_count,
+    is_passenger_count_reported,
     trip_distance,
     ratecode_id,
     store_and_fwd_flag,

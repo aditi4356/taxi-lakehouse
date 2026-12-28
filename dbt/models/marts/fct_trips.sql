@@ -10,6 +10,7 @@ SELECT
     t.vendor_id,
     t.ratecode_id,
     t.passenger_count,
+    t.is_passenger_count_reported,
     t.trip_distance,
     t.trip_duration_minutes,
     t.fare_amount,
