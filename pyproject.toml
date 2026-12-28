@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "taxi-lakehouse"
+version = "0.1.0"
+description = "Batch NYC Yellow Taxi Lakehouse using PySpark 4.1, Apache Iceberg 1.12, DuckDB, dbt, and Airflow"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "pyspark>=4.1.0,<4.2.0",
+    "duckdb>=1.2.0",
+    "dbt-core>=1.9.0",
+    "dbt-duckdb>=1.9.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.9.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = ["E501"]

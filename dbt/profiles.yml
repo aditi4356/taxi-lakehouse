@@ -1,0 +1,9 @@
+taxi_lakehouse:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('TAXI_GOLD_DB', 'warehouse/gold/taxi_gold.duckdb') }}"
+      extensions:
+        - iceberg
+      threads: 4

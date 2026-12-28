@@ -1,0 +1,24 @@
+name: "taxi_lakehouse"
+version: "0.1.0"
+config-version: 2
+
+profile: "taxi_lakehouse"
+
+model-paths: ["models"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+target-path: "target"
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+vars:
+  warehouse_dir: "{{ env_var('TAXI_WAREHOUSE_DIR', 'warehouse') }}"
+  raw_dir: "{{ env_var('TAXI_RAW_DIR', 'data/raw') }}"
+
+models:
+  taxi_lakehouse:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table

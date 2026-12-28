@@ -3,3 +3,10 @@ warehouse/
 __pycache__/
 .venv/
 *.parquet
+*.duckdb*
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dbt/target/
+dbt/logs/
+dbt/.user.yml

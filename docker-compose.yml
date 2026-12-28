@@ -1,0 +1,30 @@
+services:
+  lakehouse:
+    build: .
+    container_name: taxi-lakehouse-runner
+    environment:
+      TAXI_RAW_DIR: /app/data/raw
+      TAXI_WAREHOUSE_DIR: /app/warehouse
+      TAXI_GOLD_DB: /app/warehouse/gold/taxi_gold.duckdb
+      SPARK_DRIVER_MEMORY: 4g
+    volumes:
+      - ./data:/app/data
+      - ./warehouse:/app/warehouse
+    command: ["pytest", "-v"]
+
+  airflow:
+    image: apache/airflow:2.10.4-python3.12
+    container_name: taxi-lakehouse-airflow
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      TAXI_LAKEHOUSE_HOME: /opt/taxi-lakehouse
+      TAXI_RAW_DIR: /opt/taxi-lakehouse/data/raw
+      TAXI_WAREHOUSE_DIR: /opt/taxi-lakehouse/warehouse
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - .:/opt/taxi-lakehouse
+    ports:
+      - "8080:8080"
+    command: standalone

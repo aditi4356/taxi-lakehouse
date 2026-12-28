@@ -1,0 +1,152 @@
+"""End-to-end tests for Bronze idempotency, schema evolution, Silver cleaning, and Gold dbt."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import duckdb
+import pytest
+from pyspark.sql import functions as F
+
+from taxi_lakehouse.bronze import ingest_bronze_month
+from taxi_lakehouse.config import LakehouseConfig
+from taxi_lakehouse.gold import run_dbt
+from taxi_lakehouse.silver import transform_silver_month
+from taxi_lakehouse.spark_session import build_spark_session
+
+
+@pytest.fixture(scope="module")
+def spark_and_cfg(tmp_path_factory):
+    base = tmp_path_factory.mktemp("lakehouse_e2e")
+    raw_dir = base / "raw"
+    warehouse_dir = base / "warehouse"
+    raw_dir.mkdir(parents=True)
+
+    con = duckdb.connect()
+    # Nov 2024 fixture (19 cols):
+    # - 1 clean Nov trip
+    # - 1 clean Oct spillover trip (2024-10-31 23:55) -> must land in 2024-10 partition!
+    # - 1 Flex Fare trip (payment_type=0, NULL passenger_count) -> valid!
+    # - 1 exact duplicate of row 1 -> rejected as duplicate_trip
+    # - 1 negative fare row -> rejected as negative_amount
+    # - 1 dropoff < pickup row -> rejected as dropoff_before_pickup
+    # - 1 clock-skew 2008 row -> rejected as implausible_pickup_date
+    con.execute(
+        f"""
+        COPY (
+            SELECT * FROM (VALUES
+                (1, TIMESTAMP '2024-11-10 08:00:00', TIMESTAMP '2024-11-10 08:15:00', 1::BIGINT, 2.5::DOUBLE, 1::BIGINT, 'N', 161, 237, 1::BIGINT, 15.0::DOUBLE, 1.0::DOUBLE, 0.5::DOUBLE, 3.0::DOUBLE, 0.0::DOUBLE, 1.0::DOUBLE, 20.5::DOUBLE, 2.5::DOUBLE, 0.0::DOUBLE),
+                (1, TIMESTAMP '2024-11-10 08:00:00', TIMESTAMP '2024-11-10 08:15:00', 1::BIGINT, 2.5::DOUBLE, 1::BIGINT, 'N', 161, 237, 1::BIGINT, 15.0::DOUBLE, 1.0::DOUBLE, 0.5::DOUBLE, 3.0::DOUBLE, 0.0::DOUBLE, 1.0::DOUBLE, 20.5::DOUBLE, 2.5::DOUBLE, 0.0::DOUBLE),
+                (1, TIMESTAMP '2024-10-31 23:55:00', TIMESTAMP '2024-11-01 00:05:00', 1::BIGINT, 1.5::DOUBLE, 1::BIGINT, 'N', 161, 237, 2::BIGINT, 10.0::DOUBLE, 0.0::DOUBLE, 0.5::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 1.0::DOUBLE, 11.5::DOUBLE, 2.5::DOUBLE, 0.0::DOUBLE),
+                (2, TIMESTAMP '2024-11-12 18:00:00', TIMESTAMP '2024-11-12 18:20:00', NULL::BIGINT, 3.2::DOUBLE, NULL::BIGINT, NULL, 237, 161, 0::BIGINT, 19.0::DOUBLE, 0.0::DOUBLE, 0.5::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 1.0::DOUBLE, 20.5::DOUBLE, 2.5::DOUBLE, 0.0::DOUBLE),
+                (2, TIMESTAMP '2024-11-11 10:00:00', TIMESTAMP '2024-11-11 10:10:00', 1::BIGINT, 1.0::DOUBLE, 1::BIGINT, 'N', 161, 237, 3::BIGINT, -5.0::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, -5.0::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE),
+                (1, TIMESTAMP '2024-11-11 11:00:00', TIMESTAMP '2024-11-11 10:50:00', 1::BIGINT, 1.0::DOUBLE, 1::BIGINT, 'N', 161, 237, 1::BIGINT, 8.0::DOUBLE, 0.0::DOUBLE, 0.5::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 1.0::DOUBLE, 9.5::DOUBLE, 2.5::DOUBLE, 0.0::DOUBLE),
+                (1, TIMESTAMP '2008-12-31 23:00:00', TIMESTAMP '2008-12-31 23:10:00', 1::BIGINT, 1.0::DOUBLE, 1::BIGINT, 'N', 161, 237, 1::BIGINT, 8.0::DOUBLE, 0.0::DOUBLE, 0.5::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 1.0::DOUBLE, 9.5::DOUBLE, 2.5::DOUBLE, 0.0::DOUBLE)
+            ) AS t(
+                VendorID, tpep_pickup_datetime, tpep_dropoff_datetime,
+                passenger_count, trip_distance, RatecodeID, store_and_fwd_flag,
+                PULocationID, DOLocationID, payment_type, fare_amount, extra,
+                mta_tax, tip_amount, tolls_amount, improvement_surcharge,
+                total_amount, congestion_surcharge, Airport_fee
+            )
+        ) TO '{(raw_dir / "yellow_tripdata_2024-11.parquet").as_posix()}' (FORMAT PARQUET)
+        """
+    )
+
+    # Jan 2025 fixture (20 cols — adds cbd_congestion_fee)
+    con.execute(
+        f"""
+        COPY (
+            SELECT * FROM (VALUES
+                (1, TIMESTAMP '2025-01-06 09:00:00', TIMESTAMP '2025-01-06 09:20:00', 2::BIGINT, 3.0::DOUBLE, 1::BIGINT, 'N', 161, 237, 1::BIGINT, 18.0::DOUBLE, 1.0::DOUBLE, 0.5::DOUBLE, 4.0::DOUBLE, 0.0::DOUBLE, 1.0::DOUBLE, 25.25::DOUBLE, 2.5::DOUBLE, 0.0::DOUBLE, 0.75::DOUBLE)
+            ) AS t(
+                VendorID, tpep_pickup_datetime, tpep_dropoff_datetime,
+                passenger_count, trip_distance, RatecodeID, store_and_fwd_flag,
+                PULocationID, DOLocationID, payment_type, fare_amount, extra,
+                mta_tax, tip_amount, tolls_amount, improvement_surcharge,
+                total_amount, congestion_surcharge, Airport_fee, cbd_congestion_fee
+            )
+        ) TO '{(raw_dir / "yellow_tripdata_2025-01.parquet").as_posix()}' (FORMAT PARQUET)
+        """
+    )
+
+    (raw_dir / "taxi_zone_lookup.csv").write_text(
+        '"LocationID","Borough","Zone","service_zone"\n'
+        '161,"Manhattan","Midtown Center","Yellow Zone"\n'
+        '237,"Manhattan","Upper East Side South","Yellow Zone"\n'
+    )
+
+    cfg = LakehouseConfig(raw_dir=raw_dir, warehouse_dir=warehouse_dir, driver_memory="2g")
+    spark = build_spark_session("taxi-lakehouse-test", cfg)
+    yield spark, cfg, base
+    spark.stop()
+
+
+def test_bronze_idempotency_and_schema_evolution(spark_and_cfg):
+    spark, cfg, _ = spark_and_cfg
+
+    # First load of 2024-11 (19 cols)
+    count1 = ingest_bronze_month(spark, "2024-11", cfg)
+    assert count1 == 7
+
+    # Re-run 2024-11 -> idempotent, still 7 rows
+    count2 = ingest_bronze_month(spark, "2024-11", cfg)
+    assert count2 == 7
+    assert spark.table(cfg.bronze_table).count() == 7
+
+    # Load 2025-01 (20 cols) -> schema evolves with cbd_congestion_fee
+    count_jan = ingest_bronze_month(spark, "2025-01", cfg)
+    assert count_jan == 1
+    assert "cbd_congestion_fee" in spark.table(cfg.bronze_table).columns
+
+    # Backfill 2024-11 AFTER 2025-01 schema evolution -> works & stays idempotent
+    count_backfill = ingest_bronze_month(spark, "2024-11", cfg)
+    assert count_backfill == 7
+    assert spark.table(cfg.bronze_table).count() == 8
+
+
+def test_silver_cleaning_partitioning_and_gold_dbt(spark_and_cfg):
+    spark, cfg, base = spark_and_cfg
+
+    valid_nov, rej_nov = transform_silver_month(spark, "2024-11", cfg)
+    assert valid_nov == 3
+    assert rej_nov == 4
+
+    # Re-running Silver 2024-11 is idempotent
+    valid_nov_rerun, rej_nov_rerun = transform_silver_month(spark, "2024-11", cfg)
+    assert valid_nov_rerun == 3
+    assert rej_nov_rerun == 4
+
+    valid_jan, rej_jan = transform_silver_month(spark, "2025-01", cfg)
+    assert valid_jan == 1
+    assert rej_jan == 0
+
+    silver_df = spark.table(cfg.silver_table)
+    assert silver_df.count() == 4
+    # Out-of-month Oct trip from 2024-11 file is tagged with pickup_month = 2024-10
+    oct_rows = silver_df.filter(F.col("pickup_month") == "2024-10").count()
+    assert oct_rows == 1
+
+    # Verify rejection reasons
+    reasons = {
+        r["rejection_reason"]
+        for r in spark.table(cfg.rejected_table).select("rejection_reason").collect()
+    }
+    assert reasons == {
+        "duplicate_trip",
+        "negative_amount",
+        "dropoff_before_pickup",
+        "implausible_pickup_date",
+    }
+
+    # Run dbt build (models + all schema/singular tests) against the Silver Iceberg tables
+    dbt_dir = Path(__file__).resolve().parent.parent / "dbt"
+    gold_db = base / "gold.duckdb"
+    run_dbt(action="build", dbt_dir=dbt_dir, config=cfg, gold_db=gold_db)
+
+    con = duckdb.connect(str(gold_db), read_only=True)
+    assert con.sql("SELECT COUNT(*) FROM fct_trips").fetchall()[0][0] == 4
+    assert con.sql("SELECT COUNT(*) FROM dim_zone").fetchall()[0][0] == 2
+    assert con.sql("SELECT COUNT(*) FROM dim_payment_type").fetchall()[0][0] == 7
+    assert con.sql("SELECT SUM(total_cbd_fee_collected) FROM mart_congestion_impact").fetchall()[0][0] == 0.75
+    con.close()
