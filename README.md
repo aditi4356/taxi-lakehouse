@@ -25,14 +25,14 @@ flowchart LR
     end
 
     subgraph Silver["Silver Layer (PySpark 4.1 + Iceberg 1.12)"]
-        S1["local.silver.yellow_trips<br/>• Partitioned by months(tpep_pickup_datetime)<br/>• Dynamic source_month ± 1 day date bounds<br/>• Atomic overwrite(source_month == month)<br/>• Preserves 0-pax paid trips (is_passenger_count_reported)"]
+        S1["local.silver.yellow_trips<br/>• Partitioned by months(tpep_pickup_datetime)<br/>• Dynamic source_month ± 1 day date bounds<br/>• Atomic overwrite(source_month == month)<br/>• Keeps paid Flex trips & 0-pax paid trips"]
         S2["local.silver.rejected_trips<br/>• Partitioned by source_month<br/>• Quarantines bad rows + matched refund pairs"]
     end
 
     subgraph Gold["Gold Layer (dbt + DuckDB iceberg_scan)"]
         G0["Staging Views<br/>stg_silver_trips / stg_rejected_trips"]
-        G1["Dimensions<br/>dim_date · dim_zone · dim_payment_type"]
-        G2["Fact Table<br/>fct_trips (12.97M rows)"]
+        G1["Dimensions<br/>dim_date (full spine) · dim_zone · dim_payment_type"]
+        G2["Fact Table<br/>fct_trips (13.07M rows)"]
         G3["Business Marts<br/>mart_zone_hour_revenue<br/>mart_congestion_impact"]
     end
 
@@ -95,8 +95,9 @@ Running `python scripts/explore_raw.py` with DuckDB across the four NYC TLC Yell
 Key findings that shaped Bronze, Silver, and Gold:
 1. **Schema Evolution (`cbd_congestion_fee`):** `2025-01` introduces `cbd_congestion_fee DOUBLE` (Manhattan's Congestion Relief Zone toll rolled out Jan 5, 2025; first nonzero charges appear late Jan 4).
 2. **`NULL passenger_count` == `payment_type = 0` & Paid `0`-Passenger Trips:** In every file, `NULL passenger_count` matches `payment_type = 0` (Flex Fare / e-hail) 1-for-1, and ~25k–31k rows/month have `passenger_count = 0` despite valid fares and distances. Silver normalizes `0 -> NULL` and exposes `is_passenger_count_reported` instead of discarding valid revenue.
-3. **Matched Refund Pairs:** Dropping only negative rows leaves the original positive charge in revenue (`+$20.50` / `-$20.50` nets to `$20.50` instead of `$0`). Silver pairs matching positive/negative records on `(vendor_id, pickup, dropoff, pu_location_id, do_location_id, |fare|, |total|)` and quarantines **both** sides.
-4. **Out-of-Month & Stray Future Dates:** Files contain both legitimate 1-day midnight boundary spillover (e.g., `2024-10-31` in `2024-11`) and stray corrupted/future dates (`2002`, `2008`, and `2025-03-23` inside `2024-12`). Silver validates dynamically against `[source_month - 1 day, source_month + 1 month + 1 day)` so 2026+ months are never rejected.
+3. **Paid Flex Fare Trips with Negative Back-Calculated `fare_amount`:** For Flex Fare (`payment_type = 0`), `total_amount` is what the passenger actually paid while `fare_amount` is back-calculated (`upfront_fare - surcharges`) and can be negative on short trips (e.g., `fare_amount = -4.75`, `total_amount = +7.46`, `cbd_congestion_fee = 0.75`). **91,662** such paid trips (`71,440` in `2025-01` alone, carrying **\$40,039.50** in CBD fees) are **kept** in Silver and Gold; only Flex rows with negative `total_amount`, `tip_amount`, `tolls_amount`, or `cbd_congestion_fee` are rejected.
+4. **Matched Refund Pairs:** Dropping only negative rows leaves the original positive charge in revenue (`+$20.50` / `-$20.50` nets to `$20.50` instead of `$0`). Silver pairs matching positive/negative records on `(vendor_id, pickup, dropoff, pu_location_id, do_location_id, |fare|, |total|)` and quarantines **both** sides.
+5. **Out-of-Month & Stray Future Dates:** Files contain both legitimate 1-day midnight boundary spillover (e.g., `2024-10-31` in `2024-11`) and stray corrupted/future dates (`2002`, `2008`, and `2025-03-23` inside `2024-12`). Silver validates dynamically against `[source_month - 1 day, source_month + 1 month + 1 day)` so 2026+ months are never rejected.
 
 ---
 
@@ -111,15 +112,14 @@ Key findings that shaped Bronze, Silver, and Gold:
 - **True Event-Time Partitioning:** `local.silver.yellow_trips` uses Iceberg hidden partitioning `partitioning.months("tpep_pickup_datetime")`. Valid spillover trips automatically land in their true pickup-month partition.
 - **Atomic Backfill-Safe Idempotency:** Because rows from one `source_month` file can span multiple `pickup_month` partitions, Silver writes with a single atomic Iceberg conditional overwrite:
   `df.writeTo(table_name).overwrite(F.col("source_month") == source_month)`.
-  Unlike separate `DELETE` + `append` statements, readers never see a missing month if a job fails mid-write—verified both by E2E snapshot assertions and when re-running a timed-out `2025-01` load.
-- **Dynamic Date Window:** Validates `pickup_date` relative to each row's `source_month` (`±1 day` boundary spillover) rather than hardcoded year cutoffs.
+  Unlike separate `DELETE` + `append` statements, readers never see a missing month if a job fails mid-write.
 - **Quarantine Table (`local.silver.rejected_trips`):** Across all four months (**13,754,590** raw rows):
-  - **12,973,655** valid rows landed in `local.silver.yellow_trips` (`2024-01`: 2,842,265; `2024-11`: 3,461,713; `2024-12`: 3,463,558; `2025-01`: 3,206,119), including **1,264,453** trips with `is_passenger_count_reported = false`.
-  - **780,935** rows were quarantined in `local.silver.rejected_trips` (`2024-01`: 122,359; `2024-11`: 184,656; `2024-12`: 204,813; `2025-01`: 269,107):
+  - **13,065,317** valid rows landed in `local.silver.yellow_trips` (`2024-01`: 2,844,307; `2024-11`: 3,472,090; `2024-12`: 3,471,361; `2025-01`: 3,277,559), including **1,356,115** trips with `is_passenger_count_reported = false` and **91,662** recovered paid Flex Fare trips.
+  - **689,273** rows were quarantined in `local.silver.rejected_trips` (`2024-01`: 120,317; `2024-11`: 174,279; `2024-12`: 197,010; `2025-01`: 197,667):
     - `non_positive_distance`: **295,009**
     - `refund_reversal`: **179,778** (matched negative leg)
     - `refunded_original`: **179,778** (matched positive leg)
-    - `negative_amount`: **123,684** (unmatched negative rows — see below)
+    - `negative_amount`: **32,022** (**27,407** Standard Metered reversals — **2,536** matching `|fare_amount|` only + **24,871** standalone — and **4,615** Flex Fare rows with genuinely negative `total_amount`)
     - `dropoff_before_pickup`: **1,357**
     - `zero_fare_and_total`: **924**
     - `extreme_distance`: **320**
@@ -127,51 +127,46 @@ Key findings that shaped Bronze, Silver, and Gold:
     - `implausible_pickup_date`: **16**
     - `extreme_amount`: **3**
 
-#### Why 123,684 Negative Rows Had No Matching Charge
-Investigating the unmatched `negative_amount` bucket reveals two distinct causes:
-1. **96,277 rows (77.8%) are Flex Fare (`payment_type = 0`) upfront-fare artifacts, not refunds.** Of those, **91,537 actually have a positive `total_amount`** (e.g., `fare_amount = -4.75`, `total_amount = +7.46`, `cbd_congestion_fee = 0.75`), spiking from `8,885` in `2024-12` to `74,824` in `2025-01` when the `$0.75` CBD fee rolled out.
-2. **27,407 rows (22.2%) are Standard Metered (`1–6`) negative reversals** (`Dispute`, `Cash`, `No charge`): **2,536 (9.3%)** match a positive trip on `|fare_amount|` while differing on `|total_amount|` (partial/surcharge-adjusted reversals), and **24,871 (90.7%)** are standalone reversals with no positive twin in the same file.
-
 ---
 
 ## Step 4: Gold Star Schema & Business Answers
 
 Gold models in `dbt/` read Silver Iceberg tables directly via DuckDB's `iceberg_scan()`:
-- **Dimensions:** `dim_date` (exact matched calendar windows + `other_period`), `dim_zone`, `dim_payment_type`
-- **Fact:** `fct_trips` (**12,973,655** rows, including `is_passenger_count_reported` and `source_month`)
-- **Marts:** `mart_zone_hour_revenue`, `mart_congestion_impact` (filtered strictly to `pickup_month = source_month`, excluding `other_period`, split by `fare_segment`)
+- **Dimensions:** `dim_date` (**built from a full `generate_series` calendar spine**, not observed trip dates, so `calendar_days` is exact even for quiet boroughs like Staten Island: `61` for Nov–Dec 2024, `27` for Jan 5–31), `dim_zone`, `dim_payment_type`
+- **Fact:** `fct_trips` (**13,065,317** rows, including `is_passenger_count_reported` and `source_month`)
+- **Marts:** `mart_zone_hour_revenue`, `mart_congestion_impact` (filtered strictly to `pickup_month = source_month`, excluding `other_period`, joined to true `calendar_days` from `dim_date`, and split by `fare_segment`)
 - **Automated Tests (40/40 dbt build items passing, 0 warnings):**
   - Generic tests (using dbt 1.11+ `arguments:` syntax): `unique`, `not_null`, `accepted_values`, `relationships`.
-  - Singular tests in `dbt/tests/`: `assert_no_negative_amounts.sql`, `assert_valid_trip_timestamps.sql` (dynamic `source_month ± 1 day` check), `assert_positive_distance.sql`, and `assert_cbd_fee_only_after_jan_2025.sql`.
+  - Singular tests in `dbt/tests/`: `assert_no_negative_amounts.sql` (forbids negative `total_amount`/tips/tolls/CBD fees for all trips and negative `fare_amount` for Standard Metered, while allowing paid Flex Fare trips with back-calculated negative `fare_amount`), `assert_valid_trip_timestamps.sql`, `assert_positive_distance.sql`, and `assert_cbd_fee_only_after_jan_2025.sql`.
 
 ### Business Question Results (Matched Jan 5–31, 2024 vs Jan 5–31, 2025)
 
 1. **Which zones and hours earn the most?**
    - **Overall Top Revenue:** **Queens — JFK Airport** leads total revenue across afternoon/evening arrival peaks, topped by **16:00** (**\$3,982,143.27**, 44,430 trips at **\$89.63/trip**), followed by 15:00 (\$3.37M) and 20:00 (\$3.34M).
-   - **Top Manhattan Zone & Hour:** **Midtown Center at 17:00** (**\$1,371,088.90**, 52,510 trips, \$26.11/trip) and **18:00** (**\$1,361,855.25**, 54,878 trips), followed by **Upper East Side South at 17:00** (\$1.09M).
+   - **Top Manhattan Zone & Hour:** **Midtown Center at 17:00** (**\$1,371,874.61**, 52,701 trips, \$26.03/trip) and **18:00** (**\$1,362,951.27**, 55,163 trips), followed by **Upper East Side South at 17:00**.
 
 2. **What changed after the January 2025 congestion fee?**
-   Comparing the **exact same 27 calendar days** (`Jan 5–31, 2024` vs `Jan 5–31, 2025`, filtered to `pickup_month = source_month` so boundary spillover never inflates day counts) and splitting **Flex Fare (`payment_type = 0`)** from **Standard Metered (`1–6`)**:
+   Comparing the **exact same 27 calendar days** (`Jan 5–31, 2024` vs `Jan 5–31, 2025`, filtered to `pickup_month = source_month`, using true `calendar_days` from `dim_date`) and splitting **Flex Fare (`payment_type = 0`)** from **Standard Metered (`1–6`)**:
 
    **Manhattan (`Jan 5–31`, 27 real calendar days each):**
 
    | Fare Segment | Period | Days | Trips | Trips/Day | YoY Change | Avg Fare | Avg Tip | Avg Total | % with CBD Fee | CBD Collected |
    | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
    | **Standard Metered (1–6)** | `2024-01-05..31` | 27 | 2,176,452 | 80,609.3 | — | \$14.65 | \$2.99 | \$22.58 | 0.00% | \$0.00 |
-   | **Standard Metered (1–6)** | `2025-01-05..31` | 27 | 2,239,665 | 82,950.6 | **+2.9%** | \$14.23 | \$3.07 | \$22.84 | 76.87% | \$1,291,280.25 |
-   | **Flex Fare (0)** | `2024-01-05..31` | 27 | 93,131 | 3,449.3 | — | \$19.03 | \$1.84 | \$25.24 | 0.00% | \$0.00 |
-   | **Flex Fare (0)** | `2025-01-05..31` | 27 | 336,151 | 12,450.0 | **+260.9%** | \$16.99 | \$0.53 | \$22.21 | 83.95% | \$211,643.25 |
-   | **Combined** | `2024-01-05..31` | 27 | 2,269,583 | 84,058.6 | — | — | — | — | — | \$0.00 |
-   | **Combined** | `2025-01-05..31` | 27 | 2,575,816 | 95,400.6 | **+13.5%** | — | — | — | — | \$1,502,923.50 |
+   | **Standard Metered (1–6)** | `2025-01-05..31` | 27 | 2,239,665 | 82,950.6 | **+2.9% (roughly flat)** | \$14.23 | \$3.07 | \$22.84 | 76.87% | \$1,291,280.25 |
+   | **Flex Fare (0)** | `2024-01-05..31` | 27 | 94,964 | 3,517.2 | — | \$18.64 | \$1.81 | \$24.80 | 0.00% | \$0.00 |
+   | **Flex Fare (0)** | `2025-01-05..31` | 27 | 396,477 | 14,684.3 | **+317.5%** | \$13.72 | \$0.45 | \$19.45 | 84.11% | \$250,119.75 |
+   | **Combined** | `2024-01-05..31` | 27 | 2,271,416 | 84,126.5 | — | — | — | — | — | \$0.00 |
+   | **Combined** | `2025-01-05..31` | 27 | 2,636,142 | 97,634.9 | **+16.1%** | — | — | — | — | \$1,541,400.00 |
 
    **Outside Manhattan (`Jan 5–31`, 27 real calendar days each):**
-   - **Standard Metered (1–6):** `238,793` (`8,844.2`/day) -> `236,954` (`8,776.1`/day) — **`-0.8%` YoY**
-   - **Flex Fare (0):** `8,833` (`327.1`/day) -> `57,788` (`2,140.3`/day) — **`+554.2%` YoY**
-   - **All Boroughs CBD Fee Collected (`Jan 5–31`, in-month clean trips):** **\$1,584,165.00**
+   - **Standard Metered (1–6):** `238,793` (`8,844.2`/day) -> `236,954` (`8,776.1`/day) — **roughly flat (`-0.8%` YoY)**
+   - **Flex Fare (0):** `8,904` (`329.8`/day) -> `65,186` (`2,414.3`/day) — **`+632.1%` YoY**
+   - **All Boroughs CBD Fee Collected (`Jan 5–31`, in-month clean trips):** **\$1,624,197.00**
 
    #### What This Data Shows vs. What It Cannot Prove
-   - **What it shows:** The congestion fee rolled out broadly across both segments (**76.87%** of Standard Metered and **83.95%** of Flex Fare Manhattan trips paid it, totaling **\$1.58M** in clean trips). Standard Metered total fares stayed nearly flat (**\$22.58 -> \$22.84**), Standard Metered daily volume edged up **+2.9%** in Manhattan (and fell **-0.8%** outside Manhattan), and Flex Fare (`payment_type = 0`) reporting surged dramatically.
-   - **What it cannot prove:** That the congestion fee *caused* a double-digit jump in yellow taxi ridership. **79.4%** (`+243,020` of `+306,233`) of Manhattan's apparent **+13.5%** combined YoY growth — and **78.3%** (`+399,987` of `+510,602`) of full-January raw row growth across all boroughs — came from **Flex Fare (`payment_type = 0`)** expansion/reporting changes rather than confirmed organic metered street-hail growth.
+   - **What it shows:** The congestion fee rolled out broadly across both segments (**76.87%** of Standard Metered and **84.11%** of Flex Fare Manhattan trips paid it, totaling **\$1.62M** in clean in-month trips). Standard Metered total fares stayed nearly flat (**\$22.58 -> \$22.84**), and Standard Metered daily volume was **roughly flat** in both Manhattan (**+2.9%**, noting the calendar shift: `Jan 5–31, 2024` has **one more Saturday** while `Jan 5–31, 2025` has **one more Thursday**) and outside Manhattan (**-0.8%**).
+   - **What it cannot prove:** That the congestion fee *caused* a double-digit jump in yellow taxi ridership. **82.7%** (`+301,513` of `+364,726`) of Manhattan's apparent **+16.1%** combined YoY growth — and **78.3%** (`+399,987` of `+510,602`) of full-January raw row growth across all boroughs — came from **Flex Fare (`payment_type = 0`)** expansion/reporting changes rather than confirmed organic metered street-hail growth.
 
 ---
 
@@ -205,7 +200,7 @@ python3.12 -m venv .venv-airflow
 ```
 
 ### Airflow + Postgres in Docker
-[docker-compose.yml](docker-compose.yml) runs `LocalExecutor` against **Postgres 16** using [Dockerfile.airflow](Dockerfile.airflow) (OpenJDK 17 + isolated `/opt/lakehouse-venv` containing PySpark, DuckDB, dbt, and `taxi-lakehouse`). Pass `AIRFLOW_UID=$(id -u)` on Linux/WSL so files written to `warehouse/` and `dbt/` stay owned by your host user:
+[docker-compose.yml](docker-compose.yml) runs `LocalExecutor` against **Postgres 16** using [Dockerfile.airflow](Dockerfile.airflow) (OpenJDK 17 + isolated `/opt/lakehouse-venv` containing PySpark, DuckDB, dbt, and `taxi-lakehouse`). Pass `AIRFLOW_UID=$(id -u)` on Linux/WSL (typically `1000`) so files written to `warehouse/` and `dbt/` stay owned by your host user:
 ```bash
 export AIRFLOW_UID=$(id -u)
 docker compose up -d airflow-db
@@ -215,4 +210,4 @@ docker compose up -d airflow
 # Safe historical backfill (catchup=False by default)
 docker compose exec airflow airflow dags backfill -s 2024-11-01 -e 2025-01-01 taxi_lakehouse_monthly
 ```
-Verified end-to-end inside Docker as host UID `1001` via `airflow dags test taxi_lakehouse_monthly 2024-11-01`, with **all 5 tasks** (`ensure_raw_data -> bronze_ingest -> silver_transform -> gold_dbt_run -> gold_dbt_test`, 32/32 dbt data tests) finishing **`SUCCESS`**.
+Verified end-to-end inside Docker via `airflow dags test taxi_lakehouse_monthly 2024-11-01`, with **all 5 tasks** (`ensure_raw_data -> bronze_ingest -> silver_transform -> gold_dbt_run -> gold_dbt_test`, 32/32 dbt data tests) finishing **`SUCCESS`** under a non-default host `AIRFLOW_UID`.

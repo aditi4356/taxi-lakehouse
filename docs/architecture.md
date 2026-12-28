@@ -17,14 +17,14 @@ flowchart LR
     end
 
     subgraph Silver["Silver Layer (PySpark 4.1 + Iceberg 1.12)"]
-        S1["local.silver.yellow_trips<br/>• Partitioned by months(tpep_pickup_datetime)<br/>• Dynamic source_month ± 1 day date bounds<br/>• Atomic overwrite(source_month == month)<br/>• Preserves 0-pax paid trips (is_passenger_count_reported)"]
+        S1["local.silver.yellow_trips<br/>• Partitioned by months(tpep_pickup_datetime)<br/>• Dynamic source_month ± 1 day date bounds<br/>• Atomic overwrite(source_month == month)<br/>• Keeps paid Flex trips & 0-pax paid trips"]
         S2["local.silver.rejected_trips<br/>• Partitioned by source_month<br/>• Quarantines bad rows + matched refund pairs"]
     end
 
     subgraph Gold["Gold Layer (dbt-duckdb <1.12 + iceberg_scan)"]
         G0["Staging Views<br/>stg_silver_trips / stg_rejected_trips"]
-        G1["Dimensions<br/>dim_date · dim_zone · dim_payment_type"]
-        G2["Fact Table<br/>fct_trips (12.97M rows)"]
+        G1["Dimensions<br/>dim_date (full spine) · dim_zone · dim_payment_type"]
+        G2["Fact Table<br/>fct_trips (13.07M rows)"]
         G3["Business Marts<br/>mart_zone_hour_revenue<br/>mart_congestion_impact"]
     end
 
@@ -52,11 +52,12 @@ flowchart LR
    Before overwriting partitions, Bronze checks new columns in the incoming DataFrame and issues `ALTER TABLE ... ADD COLUMNS`, while padding typed `NULL`s if an earlier month (19 columns) is backfilled after `2025-01` (20 columns) was already loaded.
 3. **True Event-Time Partitioning + Atomic Overwrite in Silver**:
    Silver partitions by `months(tpep_pickup_datetime)` so legitimate boundary spillover trips land in their true pickup-month partition. Reloads use a single atomic Iceberg conditional overwrite (`df.writeTo(table_name).overwrite(F.col("source_month") == source_month)`) instead of separate `DELETE` + `append` commits, so a failed rerun never leaves a month missing.
-4. **Dynamic Date Bounds & Refund Pair Quarantine**:
-   - Pickup dates are validated against `[source_month - 1 day, source_month + 1 month + 1 day)`—catching `2002`/`2008` clock resets and stray future rows (like `2025-03-23` inside `2024-12`) without rejecting `2026+` months.
+4. **Segment-Aware Quality Rules & Refund Quarantine**:
+   - Pickup dates are validated against `[source_month - 1 day, source_month + 1 month + 1 day)`—catching `2002`/`2008` clock resets and stray future rows without rejecting `2026+` months.
+   - For **Flex Fare (`payment_type = 0`)**, `total_amount` is authoritative because `fare_amount` is back-calculated and can be negative on paid short trips; `91,662` paid Flex trips are preserved while truly negative Flex rows (`total_amount < 0`) are quarantined.
    - Positive charges matched to negative reversals are both quarantined (`refunded_original` / `refund_reversal`) so refunded trips do not inflate Gold revenue.
    - Paid trips with `passenger_count = 0` are preserved (`passenger_count` normalized to `NULL` with `is_passenger_count_reported = false`).
-5. **Matched YoY Congestion Comparison (`Jan 5–31, 2024` vs `Jan 5–31, 2025`)**:
-   `mart_congestion_impact` filters strictly to `pickup_month = source_month`, compares the exact same 27 calendar days in both years, and splits **Flex Fare (`payment_type = 0`)** from **Standard Metered (`1–6`)** so spillover days and Flex Fare reporting expansion cannot masquerade as organic ridership growth.
+5. **Full Calendar Spine & Matched YoY Comparison (`Jan 5–31, 2024` vs `Jan 5–31, 2025`)**:
+   `dim_date` is generated with DuckDB's `generate_series` so `calendar_days` is always exact even for quiet boroughs. `mart_congestion_impact` filters strictly to `pickup_month = source_month`, compares the exact same 27 calendar days in both years, and splits **Flex Fare (`payment_type = 0`)** from **Standard Metered (`1–6`)**.
 6. **Isolated Airflow + Postgres Runtime (`AIRFLOW_UID`)**:
    `Dockerfile.airflow` pairs `apache/airflow:2.10.4-python3.12` and Postgres 16 (`LocalExecutor`) with OpenJDK 17, group-`0` writable caches, and an isolated `/opt/lakehouse-venv` so any host `AIRFLOW_UID` can run all 5 tasks end-to-end without dependency or permission conflicts.

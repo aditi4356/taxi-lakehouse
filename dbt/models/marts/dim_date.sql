@@ -1,6 +1,15 @@
-WITH distinct_dates AS (
-    SELECT DISTINCT pickup_date AS full_date
+WITH bounds AS (
+    SELECT
+        LEAST(DATE '2024-01-01', DATE_TRUNC('month', MIN(pickup_date))::DATE) AS start_date,
+        GREATEST(
+            DATE '2025-01-31',
+            (DATE_TRUNC('month', MAX(pickup_date)) + INTERVAL 1 MONTH - INTERVAL 1 DAY)::DATE
+        ) AS end_date
     FROM {{ ref('stg_silver_trips') }}
+),
+calendar AS (
+    SELECT UNNEST(generate_series(start_date, end_date, INTERVAL 1 DAY))::DATE AS full_date
+    FROM bounds
 )
 
 SELECT
@@ -22,5 +31,5 @@ SELECT
         ELSE 'other_period'
     END AS congestion_period,
     full_date >= DATE '2025-01-05' AS is_post_congestion_fee
-FROM distinct_dates
+FROM calendar
 ORDER BY full_date

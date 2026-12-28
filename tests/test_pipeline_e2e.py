@@ -244,5 +244,9 @@ def test_silver_cleaning_partitioning_and_gold_dbt(spark_and_cfg):
     nov_days = con.sql(
         "SELECT MAX(calendar_days) FROM mart_congestion_impact WHERE congestion_period = 'nov_dec_2024_holiday'"
     ).fetchall()[0][0]
-    assert nov_days == 2
+    assert nov_days == 61
+    jan_days = con.sql(
+        "SELECT MAX(calendar_days) FROM mart_congestion_impact WHERE congestion_period = 'jan_2025_post_cbd'"
+    ).fetchall()[0][0]
+    assert jan_days == 27
     con.close()
