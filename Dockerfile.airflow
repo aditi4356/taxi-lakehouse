@@ -1,0 +1,22 @@
+FROM apache/airflow:2.10.4-python3.12
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    openjdk-17-jre-headless \
+    procps \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/lakehouse-venv \
+    && chown airflow:0 /opt/lakehouse-venv
+ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+
+USER airflow
+COPY --chown=airflow:0 requirements.txt pyproject.toml /tmp/lakehouse-build/
+COPY --chown=airflow:0 src/ /tmp/lakehouse-build/src/
+RUN python -m venv /opt/lakehouse-venv && \
+    /opt/lakehouse-venv/bin/pip install --no-cache-dir --upgrade pip && \
+    /opt/lakehouse-venv/bin/pip install --no-cache-dir -r /tmp/lakehouse-build/requirements.txt && \
+    /opt/lakehouse-venv/bin/pip install --no-cache-dir --no-deps /tmp/lakehouse-build
+
+ENV TAXI_LAKEHOUSE_HOME=/opt/taxi-lakehouse \
+    TAXI_PYTHON_BIN=/opt/lakehouse-venv/bin/python
