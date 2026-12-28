@@ -16,7 +16,10 @@ COPY --chown=airflow:0 src/ /tmp/lakehouse-build/src/
 RUN python -m venv /opt/lakehouse-venv && \
     /opt/lakehouse-venv/bin/pip install --no-cache-dir --upgrade pip && \
     /opt/lakehouse-venv/bin/pip install --no-cache-dir -r /tmp/lakehouse-build/requirements.txt && \
-    /opt/lakehouse-venv/bin/pip install --no-cache-dir --no-deps /tmp/lakehouse-build
+    /opt/lakehouse-venv/bin/pip install --no-cache-dir --no-deps /tmp/lakehouse-build && \
+    mkdir -p /home/airflow/.ivy2.5.2 /home/airflow/.duckdb && \
+    chmod -R g+rwX /home/airflow && \
+    chmod -R g+rX /opt/lakehouse-venv
 
 ENV TAXI_LAKEHOUSE_HOME=/opt/taxi-lakehouse \
     TAXI_PYTHON_BIN=/opt/lakehouse-venv/bin/python
