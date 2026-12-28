@@ -6,6 +6,7 @@ import os
 from datetime import datetime, timedelta
 
 from airflow import DAG
+from airflow.models.param import Param
 from airflow.operators.bash import BashOperator
 
 PROJECT_ROOT = os.environ.get("TAXI_LAKEHOUSE_HOME", "/opt/taxi-lakehouse")
@@ -26,11 +27,18 @@ with DAG(
     default_args=DEFAULT_ARGS,
     start_date=datetime(2024, 11, 1),
     schedule="@monthly",
-    catchup=True,
+    catchup=False,
     max_active_runs=1,
+    params={
+        "month": Param(
+            default="",
+            type="string",
+            description="Optional YYYY-MM override; defaults to logical_date",
+        )
+    },
     tags=["lakehouse", "pyspark", "iceberg", "dbt"],
 ) as dag:
-    month_expr = "{{ params.month if params.month else logical_date.strftime('%Y-%m') }}"
+    month_expr = "{{ params.get('month') or logical_date.strftime('%Y-%m') }}"
 
     ensure_raw_data = BashOperator(
         task_id="ensure_raw_data",
