@@ -103,6 +103,10 @@ def apply_quality_rules(normalized_df: DataFrame) -> tuple[DataFrame, DataFrame]
         F.coalesce(F.col("cbd_congestion_fee"), F.lit(0.0)),
     )
 
+    month_start = F.to_date(F.concat(F.col("source_month"), F.lit("-01")))
+    window_start = F.date_sub(month_start, 1)
+    window_end = F.date_add(F.add_months(month_start, 1), 1)
+
     rule_reason = (
         F.when(
             F.col("tpep_pickup_datetime").isNull() | F.col("tpep_dropoff_datetime").isNull(),
@@ -113,11 +117,7 @@ def apply_quality_rules(normalized_df: DataFrame) -> tuple[DataFrame, DataFrame]
             F.lit("dropoff_before_pickup"),
         )
         .when(
-            (F.col("tpep_pickup_datetime") < F.lit("2024-01-01 00:00:00").cast(TimestampType()))
-            | (
-                F.col("tpep_pickup_datetime")
-                >= F.lit("2026-01-01 00:00:00").cast(TimestampType())
-            ),
+            (F.col("pickup_date") < window_start) | (F.col("pickup_date") >= window_end),
             F.lit("implausible_pickup_date"),
         )
         .when(F.col("trip_duration_minutes") > 1440.0, F.lit("implausible_duration"))
@@ -189,8 +189,7 @@ def _write_idempotent_by_source_month(
             .create()
         )
     else:
-        spark.sql(f"DELETE FROM {table_name} WHERE source_month = '{source_month}'")
-        df.writeTo(table_name).append()
+        df.writeTo(table_name).overwrite(F.col("source_month") == source_month)
 
 
 def transform_silver_month(

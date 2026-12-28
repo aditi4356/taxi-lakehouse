@@ -31,6 +31,7 @@ def spark_and_cfg(tmp_path_factory):
     # - 1 negative fare row -> rejected as negative_amount
     # - 1 dropoff < pickup row -> rejected as dropoff_before_pickup
     # - 1 clock-skew 2008 row -> rejected as implausible_pickup_date
+    # - 1 stray future 2025-03-23 row -> rejected as implausible_pickup_date
     con.execute(
         f"""
         COPY (
@@ -41,7 +42,8 @@ def spark_and_cfg(tmp_path_factory):
                 (2, TIMESTAMP '2024-11-12 18:00:00', TIMESTAMP '2024-11-12 18:20:00', NULL::BIGINT, 3.2::DOUBLE, NULL::BIGINT, NULL, 237, 161, 0::BIGINT, 19.0::DOUBLE, 0.0::DOUBLE, 0.5::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 1.0::DOUBLE, 20.5::DOUBLE, 2.5::DOUBLE, 0.0::DOUBLE),
                 (2, TIMESTAMP '2024-11-11 10:00:00', TIMESTAMP '2024-11-11 10:10:00', 1::BIGINT, 1.0::DOUBLE, 1::BIGINT, 'N', 161, 237, 3::BIGINT, -5.0::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, -5.0::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE),
                 (1, TIMESTAMP '2024-11-11 11:00:00', TIMESTAMP '2024-11-11 10:50:00', 1::BIGINT, 1.0::DOUBLE, 1::BIGINT, 'N', 161, 237, 1::BIGINT, 8.0::DOUBLE, 0.0::DOUBLE, 0.5::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 1.0::DOUBLE, 9.5::DOUBLE, 2.5::DOUBLE, 0.0::DOUBLE),
-                (1, TIMESTAMP '2008-12-31 23:00:00', TIMESTAMP '2008-12-31 23:10:00', 1::BIGINT, 1.0::DOUBLE, 1::BIGINT, 'N', 161, 237, 1::BIGINT, 8.0::DOUBLE, 0.0::DOUBLE, 0.5::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 1.0::DOUBLE, 9.5::DOUBLE, 2.5::DOUBLE, 0.0::DOUBLE)
+                (1, TIMESTAMP '2008-12-31 23:00:00', TIMESTAMP '2008-12-31 23:10:00', 1::BIGINT, 1.0::DOUBLE, 1::BIGINT, 'N', 161, 237, 1::BIGINT, 8.0::DOUBLE, 0.0::DOUBLE, 0.5::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 1.0::DOUBLE, 9.5::DOUBLE, 2.5::DOUBLE, 0.0::DOUBLE),
+                (1, TIMESTAMP '2025-03-23 20:42:06', TIMESTAMP '2025-03-23 20:55:00', 1::BIGINT, 2.0::DOUBLE, 1::BIGINT, 'N', 161, 237, 1::BIGINT, 12.0::DOUBLE, 0.0::DOUBLE, 0.5::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 1.0::DOUBLE, 13.5::DOUBLE, 2.5::DOUBLE, 0.0::DOUBLE)
             ) AS t(
                 VendorID, tpep_pickup_datetime, tpep_dropoff_datetime,
                 passenger_count, trip_distance, RatecodeID, store_and_fwd_flag,
@@ -70,6 +72,23 @@ def spark_and_cfg(tmp_path_factory):
         """
     )
 
+    # Feb 2026 fixture (20 cols — verifies no hardcoded 2026 cutoff bug)
+    con.execute(
+        f"""
+        COPY (
+            SELECT * FROM (VALUES
+                (1, TIMESTAMP '2026-02-10 10:00:00', TIMESTAMP '2026-02-10 10:15:00', 1::BIGINT, 2.2::DOUBLE, 1::BIGINT, 'N', 161, 237, 1::BIGINT, 14.0::DOUBLE, 1.0::DOUBLE, 0.5::DOUBLE, 3.0::DOUBLE, 0.0::DOUBLE, 1.0::DOUBLE, 20.25::DOUBLE, 2.5::DOUBLE, 0.0::DOUBLE, 0.75::DOUBLE)
+            ) AS t(
+                VendorID, tpep_pickup_datetime, tpep_dropoff_datetime,
+                passenger_count, trip_distance, RatecodeID, store_and_fwd_flag,
+                PULocationID, DOLocationID, payment_type, fare_amount, extra,
+                mta_tax, tip_amount, tolls_amount, improvement_surcharge,
+                total_amount, congestion_surcharge, Airport_fee, cbd_congestion_fee
+            )
+        ) TO '{(raw_dir / "yellow_tripdata_2026-02.parquet").as_posix()}' (FORMAT PARQUET)
+        """
+    )
+
     (raw_dir / "taxi_zone_lookup.csv").write_text(
         '"LocationID","Borough","Zone","service_zone"\n'
         '161,"Manhattan","Midtown Center","Yellow Zone"\n'
@@ -87,22 +106,26 @@ def test_bronze_idempotency_and_schema_evolution(spark_and_cfg):
 
     # First load of 2024-11 (19 cols)
     count1 = ingest_bronze_month(spark, "2024-11", cfg)
-    assert count1 == 7
+    assert count1 == 8
 
-    # Re-run 2024-11 -> idempotent, still 7 rows
+    # Re-run 2024-11 -> idempotent, still 8 rows
     count2 = ingest_bronze_month(spark, "2024-11", cfg)
-    assert count2 == 7
-    assert spark.table(cfg.bronze_table).count() == 7
+    assert count2 == 8
+    assert spark.table(cfg.bronze_table).count() == 8
 
     # Load 2025-01 (20 cols) -> schema evolves with cbd_congestion_fee
     count_jan = ingest_bronze_month(spark, "2025-01", cfg)
     assert count_jan == 1
     assert "cbd_congestion_fee" in spark.table(cfg.bronze_table).columns
 
+    # Load 2026-02 (20 cols) -> verifies future years work end-to-end
+    count_2026 = ingest_bronze_month(spark, "2026-02", cfg)
+    assert count_2026 == 1
+
     # Backfill 2024-11 AFTER 2025-01 schema evolution -> works & stays idempotent
     count_backfill = ingest_bronze_month(spark, "2024-11", cfg)
-    assert count_backfill == 7
-    assert spark.table(cfg.bronze_table).count() == 8
+    assert count_backfill == 8
+    assert spark.table(cfg.bronze_table).count() == 10
 
 
 def test_silver_cleaning_partitioning_and_gold_dbt(spark_and_cfg):
@@ -110,22 +133,43 @@ def test_silver_cleaning_partitioning_and_gold_dbt(spark_and_cfg):
 
     valid_nov, rej_nov = transform_silver_month(spark, "2024-11", cfg)
     assert valid_nov == 3
-    assert rej_nov == 4
+    assert rej_nov == 5
 
-    # Re-running Silver 2024-11 is idempotent
+    snaps_before = spark.sql(f"SELECT operation FROM {cfg.silver_table}.snapshots").collect()
+
+    # Re-running Silver 2024-11 is idempotent AND uses a single atomic overwrite snapshot
     valid_nov_rerun, rej_nov_rerun = transform_silver_month(spark, "2024-11", cfg)
     assert valid_nov_rerun == 3
-    assert rej_nov_rerun == 4
+    assert rej_nov_rerun == 5
+
+    snaps_after = spark.sql(f"SELECT operation FROM {cfg.silver_table}.snapshots").collect()
+    assert len(snaps_after) == len(snaps_before) + 1
+    assert snaps_after[-1]["operation"] == "overwrite"
 
     valid_jan, rej_jan = transform_silver_month(spark, "2025-01", cfg)
     assert valid_jan == 1
     assert rej_jan == 0
 
+    # 2026-02 trip in a 2026-02 file must be accepted (no hardcoded 2026 cutoff)
+    valid_2026, rej_2026 = transform_silver_month(spark, "2026-02", cfg)
+    assert valid_2026 == 1
+    assert rej_2026 == 0
+
     silver_df = spark.table(cfg.silver_table)
-    assert silver_df.count() == 4
+    assert silver_df.count() == 5
     # Out-of-month Oct trip from 2024-11 file is tagged with pickup_month = 2024-10
     oct_rows = silver_df.filter(F.col("pickup_month") == "2024-10").count()
     assert oct_rows == 1
+
+    # Verify both clock-skew 2008 and stray future 2025-03-23 rows were rejected
+    implausible_dates = {
+        str(r["pickup_date"])
+        for r in spark.table(cfg.rejected_table)
+        .filter(F.col("rejection_reason") == "implausible_pickup_date")
+        .select("pickup_date")
+        .collect()
+    }
+    assert implausible_dates == {"2008-12-31", "2025-03-23"}
 
     # Verify rejection reasons
     reasons = {
@@ -145,8 +189,8 @@ def test_silver_cleaning_partitioning_and_gold_dbt(spark_and_cfg):
     run_dbt(action="build", dbt_dir=dbt_dir, config=cfg, gold_db=gold_db)
 
     con = duckdb.connect(str(gold_db), read_only=True)
-    assert con.sql("SELECT COUNT(*) FROM fct_trips").fetchall()[0][0] == 4
+    assert con.sql("SELECT COUNT(*) FROM fct_trips").fetchall()[0][0] == 5
     assert con.sql("SELECT COUNT(*) FROM dim_zone").fetchall()[0][0] == 2
     assert con.sql("SELECT COUNT(*) FROM dim_payment_type").fetchall()[0][0] == 7
-    assert con.sql("SELECT SUM(total_cbd_fee_collected) FROM mart_congestion_impact").fetchall()[0][0] == 0.75
+    assert con.sql("SELECT SUM(total_cbd_fee_collected) FROM mart_congestion_impact").fetchall()[0][0] == 1.5
     con.close()
