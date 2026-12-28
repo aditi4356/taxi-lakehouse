@@ -119,7 +119,7 @@ Key findings that shaped Bronze, Silver, and Gold:
     - `non_positive_distance`: **295,009**
     - `refund_reversal`: **179,778** (matched negative leg)
     - `refunded_original`: **179,778** (matched positive leg)
-    - `negative_amount`: **123,684** (unmatched reversals)
+    - `negative_amount`: **123,684** (unmatched negative rows — see below)
     - `dropoff_before_pickup`: **1,357**
     - `zero_fare_and_total`: **924**
     - `extreme_distance`: **320**
@@ -127,37 +127,51 @@ Key findings that shaped Bronze, Silver, and Gold:
     - `implausible_pickup_date`: **16**
     - `extreme_amount`: **3**
 
+#### Why 123,684 Negative Rows Had No Matching Charge
+Investigating the unmatched `negative_amount` bucket reveals two distinct causes:
+1. **96,277 rows (77.8%) are Flex Fare (`payment_type = 0`) upfront-fare artifacts, not refunds.** Of those, **91,537 actually have a positive `total_amount`** (e.g., `fare_amount = -4.75`, `total_amount = +7.46`, `cbd_congestion_fee = 0.75`), spiking from `8,885` in `2024-12` to `74,824` in `2025-01` when the `$0.75` CBD fee rolled out.
+2. **27,407 rows (22.2%) are Standard Metered (`1–6`) negative reversals** (`Dispute`, `Cash`, `No charge`): **2,536 (9.3%)** match a positive trip on `|fare_amount|` while differing on `|total_amount|` (partial/surcharge-adjusted reversals), and **24,871 (90.7%)** are standalone reversals with no positive twin in the same file.
+
 ---
 
 ## Step 4: Gold Star Schema & Business Answers
 
 Gold models in `dbt/` read Silver Iceberg tables directly via DuckDB's `iceberg_scan()`:
-- **Dimensions:** `dim_date` (`jan_2024_yoy_baseline`, `pre_cbd_holiday`, `jan_2025_pre_rollout`, `post_cbd`), `dim_zone`, `dim_payment_type`
-- **Fact:** `fct_trips` (**12,973,655** rows, including `is_passenger_count_reported`)
-- **Marts:** `mart_zone_hour_revenue`, `mart_congestion_impact`
-- **Automated Tests (38/38 dbt build items passing, 0 warnings):**
+- **Dimensions:** `dim_date` (exact matched calendar windows + `other_period`), `dim_zone`, `dim_payment_type`
+- **Fact:** `fct_trips` (**12,973,655** rows, including `is_passenger_count_reported` and `source_month`)
+- **Marts:** `mart_zone_hour_revenue`, `mart_congestion_impact` (filtered strictly to `pickup_month = source_month`, excluding `other_period`, split by `fare_segment`)
+- **Automated Tests (40/40 dbt build items passing, 0 warnings):**
   - Generic tests (using dbt 1.11+ `arguments:` syntax): `unique`, `not_null`, `accepted_values`, `relationships`.
   - Singular tests in `dbt/tests/`: `assert_no_negative_amounts.sql`, `assert_valid_trip_timestamps.sql` (dynamic `source_month ± 1 day` check), `assert_positive_distance.sql`, and `assert_cbd_fee_only_after_jan_2025.sql`.
 
-### Business Question Results (Including Jan 2024 YoY Baseline)
+### Business Question Results (Matched Jan 5–31, 2024 vs Jan 5–31, 2025)
 
 1. **Which zones and hours earn the most?**
    - **Overall Top Revenue:** **Queens — JFK Airport** leads total revenue across afternoon/evening arrival peaks, topped by **16:00** (**\$3,982,143.27**, 44,430 trips at **\$89.63/trip**), followed by 15:00 (\$3.37M) and 20:00 (\$3.34M).
    - **Top Manhattan Zone & Hour:** **Midtown Center at 17:00** (**\$1,371,088.90**, 52,510 trips, \$26.11/trip) and **18:00** (**\$1,361,855.25**, 54,878 trips), followed by **Upper East Side South at 17:00** (\$1.09M).
 
 2. **What changed after the January 2025 congestion fee?**
-   Comparing **Manhattan** across all four periods shows why the **Jan 2024 YoY baseline** matters:
+   Comparing the **exact same 27 calendar days** (`Jan 5–31, 2024` vs `Jan 5–31, 2025`, filtered to `pickup_month = source_month` so boundary spillover never inflates day counts) and splitting **Flex Fare (`payment_type = 0`)** from **Standard Metered (`1–6`)**:
 
-   | Period | Active Days* | Avg Daily Trips | Avg Fare | Avg Tip | Avg Total | % with CBD Fee | CBD Collected |
-   | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-   | `jan_2024_yoy_baseline` | 33 | 77,289.2 | \$14.92 | \$2.93 | \$22.79 | 0.00% | \$0.00 |
-   | `pre_cbd_holiday` (Nov–Dec 2024) | 62 | 99,622.5 | \$16.57 | \$3.05 | \$24.54 | 0.00% | \$0.00 |
-   | `jan_2025_pre_rollout` (Jan 1–4) | 4 | 73,554.3 | \$15.39 | \$2.82 | \$23.06 | 0.11% | \$250.50 |
-   | `post_cbd` (Jan 5+ 2025) | 28 | 91,993.5 | \$14.59 | \$2.74 | \$22.76 | **77.80%** | **\$1,502,924.25** |
+   **Manhattan (`Jan 5–31`, 27 real calendar days each):**
 
-   - *Note: `±1 day` midnight boundary spillover trips add 1–2 partial edge dates to `jan_2024_yoy_baseline` (33) and `post_cbd` (28).*
-   - Comparing Nov–Dec to January alone makes volume look *down* (`-7.7%` daily trips, `-\$1.78` avg total) due to holiday seasonality. Against **Jan 2024**, post-CBD daily Manhattan trips were actually **+19.0% higher** and average total fare was virtually flat (**\$22.79 -> \$22.76**).
-   - Across all boroughs, clean trips collected **\$1,584,453.75** in `cbd_congestion_fee` (**77.80%** of Manhattan, **41.44%** of Queens, and **18.62%** of Brooklyn post-CBD trips).
+   | Fare Segment | Period | Days | Trips | Trips/Day | YoY Change | Avg Fare | Avg Tip | Avg Total | % with CBD Fee | CBD Collected |
+   | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+   | **Standard Metered (1–6)** | `2024-01-05..31` | 27 | 2,176,452 | 80,609.3 | — | \$14.65 | \$2.99 | \$22.58 | 0.00% | \$0.00 |
+   | **Standard Metered (1–6)** | `2025-01-05..31` | 27 | 2,239,665 | 82,950.6 | **+2.9%** | \$14.23 | \$3.07 | \$22.84 | 76.87% | \$1,291,280.25 |
+   | **Flex Fare (0)** | `2024-01-05..31` | 27 | 93,131 | 3,449.3 | — | \$19.03 | \$1.84 | \$25.24 | 0.00% | \$0.00 |
+   | **Flex Fare (0)** | `2025-01-05..31` | 27 | 336,151 | 12,450.0 | **+260.9%** | \$16.99 | \$0.53 | \$22.21 | 83.95% | \$211,643.25 |
+   | **Combined** | `2024-01-05..31` | 27 | 2,269,583 | 84,058.6 | — | — | — | — | — | \$0.00 |
+   | **Combined** | `2025-01-05..31` | 27 | 2,575,816 | 95,400.6 | **+13.5%** | — | — | — | — | \$1,502,923.50 |
+
+   **Outside Manhattan (`Jan 5–31`, 27 real calendar days each):**
+   - **Standard Metered (1–6):** `238,793` (`8,844.2`/day) -> `236,954` (`8,776.1`/day) — **`-0.8%` YoY**
+   - **Flex Fare (0):** `8,833` (`327.1`/day) -> `57,788` (`2,140.3`/day) — **`+554.2%` YoY**
+   - **All Boroughs CBD Fee Collected (`Jan 5–31`, in-month clean trips):** **\$1,584,165.00**
+
+   #### What This Data Shows vs. What It Cannot Prove
+   - **What it shows:** The congestion fee rolled out broadly across both segments (**76.87%** of Standard Metered and **83.95%** of Flex Fare Manhattan trips paid it, totaling **\$1.58M** in clean trips). Standard Metered total fares stayed nearly flat (**\$22.58 -> \$22.84**), Standard Metered daily volume edged up **+2.9%** in Manhattan (and fell **-0.8%** outside Manhattan), and Flex Fare (`payment_type = 0`) reporting surged dramatically.
+   - **What it cannot prove:** That the congestion fee *caused* a double-digit jump in yellow taxi ridership. **79.4%** (`+243,020` of `+306,233`) of Manhattan's apparent **+13.5%** combined YoY growth — and **78.3%** (`+399,987` of `+510,602`) of full-January raw row growth across all boroughs — came from **Flex Fare (`payment_type = 0`)** expansion/reporting changes rather than confirmed organic metered street-hail growth.
 
 ---
 
@@ -191,13 +205,14 @@ python3.12 -m venv .venv-airflow
 ```
 
 ### Airflow + Postgres in Docker
-[docker-compose.yml](docker-compose.yml) runs `LocalExecutor` against **Postgres 16** using [Dockerfile.airflow](Dockerfile.airflow) (OpenJDK 17 + isolated `/opt/lakehouse-venv` containing PySpark, DuckDB, dbt, and `taxi-lakehouse`):
+[docker-compose.yml](docker-compose.yml) runs `LocalExecutor` against **Postgres 16** using [Dockerfile.airflow](Dockerfile.airflow) (OpenJDK 17 + isolated `/opt/lakehouse-venv` containing PySpark, DuckDB, dbt, and `taxi-lakehouse`). Pass `AIRFLOW_UID=$(id -u)` on Linux/WSL so files written to `warehouse/` and `dbt/` stay owned by your host user:
 ```bash
+export AIRFLOW_UID=$(id -u)
 docker compose up -d airflow-db
-docker compose run --rm airflow bash -c "airflow db migrate && airflow dags list-import-errors && airflow tasks render taxi_lakehouse_monthly bronze_ingest 2024-11-01"
+docker compose run --rm airflow bash -c "airflow db migrate && airflow dags list-import-errors && airflow dags test taxi_lakehouse_monthly 2024-11-01"
 docker compose up -d airflow
 
 # Safe historical backfill (catchup=False by default)
 docker compose exec airflow airflow dags backfill -s 2024-11-01 -e 2025-01-01 taxi_lakehouse_monthly
 ```
-Verified end-to-end inside Docker with `airflow tasks test taxi_lakehouse_monthly bronze_ingest 2024-11-01` executing PySpark + Iceberg and returning `SUCCESS`.
+Verified end-to-end inside Docker as host UID `1001` via `airflow dags test taxi_lakehouse_monthly 2024-11-01`, with **all 5 tasks** (`ensure_raw_data -> bronze_ingest -> silver_transform -> gold_dbt_run -> gold_dbt_test`, 32/32 dbt data tests) finishing **`SUCCESS`**.

@@ -56,7 +56,7 @@ flowchart LR
    - Pickup dates are validated against `[source_month - 1 day, source_month + 1 month + 1 day)`—catching `2002`/`2008` clock resets and stray future rows (like `2025-03-23` inside `2024-12`) without rejecting `2026+` months.
    - Positive charges matched to negative reversals are both quarantined (`refunded_original` / `refund_reversal`) so refunded trips do not inflate Gold revenue.
    - Paid trips with `passenger_count = 0` are preserved (`passenger_count` normalized to `NULL` with `is_passenger_count_reported = false`).
-5. **YoY Congestion Baseline (`2024-01` vs `2025-01`)**:
-   Including January 2024 separates post-holiday January seasonality from the January 2025 Manhattan CBD congestion fee rollout.
-6. **Isolated Airflow + Postgres Runtime**:
-   `Dockerfile.airflow` pairs `apache/airflow:2.10.4-python3.12` and Postgres 16 (`LocalExecutor`) with OpenJDK 17 and an isolated `/opt/lakehouse-venv` to avoid dependency conflicts between Airflow and `dbt-core`/`pyspark`.
+5. **Matched YoY Congestion Comparison (`Jan 5–31, 2024` vs `Jan 5–31, 2025`)**:
+   `mart_congestion_impact` filters strictly to `pickup_month = source_month`, compares the exact same 27 calendar days in both years, and splits **Flex Fare (`payment_type = 0`)** from **Standard Metered (`1–6`)** so spillover days and Flex Fare reporting expansion cannot masquerade as organic ridership growth.
+6. **Isolated Airflow + Postgres Runtime (`AIRFLOW_UID`)**:
+   `Dockerfile.airflow` pairs `apache/airflow:2.10.4-python3.12` and Postgres 16 (`LocalExecutor`) with OpenJDK 17, group-`0` writable caches, and an isolated `/opt/lakehouse-venv` so any host `AIRFLOW_UID` can run all 5 tasks end-to-end without dependency or permission conflicts.
